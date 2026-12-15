@@ -35,7 +35,7 @@
 //! | Let          | Infer binding, *generalise*, extend env, infer body |
 //! | If           | Check cond :: Bool, unify branches |
 //! | Case         | Infer scrutinee, check each alternative |
-//! | Do           | Thread `IO a` through statement sequence |
+//! | Do           | Give each block a fresh monad meta `m`, infer statements as `m a` |
 //! | Tuple        | Infer each element, return `(a, b, …)` |
 //! | List         | Infer elements, unify to common type `[a]` |
 //! | InfixApp     | Desugar to application, same as App |
@@ -60,7 +60,6 @@
 //!
 //! - Type-class constraints (issue #37) are not resolved here; they remain
 //!   as unsolved metavariables.  Built-in numeric operations assume `Int`.
-//! - `do`-notation assumes `IO` monad — no monad inference.
 //! - Operator sections desugar to lambdas (synthetic metavars).
 //! - Type annotations in source (`expr :: Type`) are parsed but the AST
 //!   `Type` is not yet converted to `HType` — tracked as follow-up issue.
@@ -126,12 +125,6 @@ pub const InferCtx = struct {
     u_supply: *UniqueSupply,
     diags: *DiagnosticCollector,
 
-    /// The current monad type constructor for do-notation inference.
-    /// When inferring a do-block, this is set to a fresh meta representing `m`,
-    /// and all statements in the block use the same `m`. After the do-block,
-    /// this is reset to null.
-    /// See #176.
-    monad_type: ?*HType = null,
     local_binders: std.AutoHashMapUnmanaged(naming_mod.Unique, *HType) = .{},
 
     /// Lookup map for type constructor names from the renamed module.
@@ -177,7 +170,6 @@ pub const InferCtx = struct {
             .mv_supply = mv_supply,
             .u_supply = u_supply,
             .diags = diags,
-            .monad_type = null,
             .local_binders = .{},
             .class_env = ClassEnv.init(alloc),
         };
@@ -1504,16 +1496,11 @@ pub fn infer(ctx: *InferCtx, expr: RExpr) std.mem.Allocator.Error!*HType {
             const stmts = d.stmts;
             if (stmts.len == 0) break :blk try ctx.freshMeta();
 
-            // Set up the monad type context for this do-block
-            // The monad_type is a fresh meta that will unify with the actual monad used
-            const prev_monad = ctx.monad_type;
-            defer {
-                ctx.monad_type = prev_monad;
-            }
-            // Use the existing monad_type if already set (nested do-blocks share the monad),
-            // otherwise create a fresh one
-            const monad_ty = prev_monad orelse try ctx.freshMeta();
-            ctx.monad_type = monad_ty;
+            // Every do-block gets its own monad metavariable (#938).  All the
+            // statements in this block unify against this one meta, while a
+            // lexically nested block allocates its own — nested blocks need
+            // not share a monad (e.g. a `Maybe` block inside an `IO` block).
+            const monad_ty = try ctx.freshMeta();
 
             try ctx.env.push();
             defer ctx.env.pop();
@@ -1540,11 +1527,11 @@ pub fn infer(ctx: *InferCtx, expr: RExpr) std.mem.Allocator.Error!*HType {
 
             // Infer each statement, tracking the inner type `a` of the last statement
             var last_inner: *HType = try ctx.freshMeta();
-            for (stmts) |stmt| last_inner = try inferStmt(ctx, stmt);
+            for (stmts) |stmt| last_inner = try inferStmt(ctx, monad_ty, stmt);
 
             // The result type of the do-block is `m a`, not just `a`
             // Wrap the last inner type in the monadic type
-            break :blk try monadTy(ctx, last_inner);
+            break :blk try monadTy(ctx, monad_ty, last_inner);
         },
 
         // ── Tuple ─────────────────────────────────────────────────────
@@ -1870,12 +1857,15 @@ fn inferRhs(ctx: *InferCtx, rhs: RRhs) std.mem.Allocator.Error!*HType {
 // ── Statement inference (do-notation) ──────────────────────────────────
 
 /// Infer the inner type of a do-statement (the `a` in `m a`).
-fn inferStmt(ctx: *InferCtx, stmt: RStmt) std.mem.Allocator.Error!*HType {
+///
+/// `monad_ty` is the owning block's monad metavariable; all statements of one
+/// block pass the same meta, while a nested block allocates its own (#938).
+fn inferStmt(ctx: *InferCtx, monad_ty: *HType, stmt: RStmt) std.mem.Allocator.Error!*HType {
     return switch (stmt) {
         .Generator => |g| blk: {
             const action_ty = try infer(ctx, g.expr);
             const pat_ty = try inferPat(ctx, g.pat);
-            const monad_pat = try monadTy(ctx, pat_ty);
+            const monad_pat = try monadTy(ctx, monad_ty, pat_ty);
             // Use action expression span for better diagnostics
             const action_span = getExprSpan(g.expr);
             try ctx.unifyNow(action_ty, monad_pat, action_span);
@@ -1884,7 +1874,7 @@ fn inferStmt(ctx: *InferCtx, stmt: RStmt) std.mem.Allocator.Error!*HType {
         .Qualifier => |e| blk: {
             const ty = try infer(ctx, e);
             const inner = try ctx.freshMeta();
-            const monad_inner = try monadTy(ctx, inner);
+            const monad_inner = try monadTy(ctx, monad_ty, inner);
             // Use qualifier expression span for better diagnostics
             const qual_span = getExprSpan(e);
             try ctx.unifyNow(ty, monad_inner, qual_span);
@@ -1893,7 +1883,7 @@ fn inferStmt(ctx: *InferCtx, stmt: RStmt) std.mem.Allocator.Error!*HType {
         .Stmt => |e| blk: {
             const ty = try infer(ctx, e);
             const inner = try ctx.freshMeta();
-            const monad_inner = try monadTy(ctx, inner);
+            const monad_inner = try monadTy(ctx, monad_ty, inner);
             // Use statement expression span for better diagnostics
             const stmt_span = getExprSpan(e);
             try ctx.unifyNow(ty, monad_inner, stmt_span);
@@ -2864,36 +2854,21 @@ fn stringTy() HType {
     } };
 }
 
-fn ioTy(inner: HType, alloc: std.mem.Allocator) std.mem.Allocator.Error!HType {
-    const args = try alloc.dupe(HType, &.{inner});
-    return HType{ .Con = .{ .name = Known.Type.IO, .args = args } };
-}
-
-/// Build a monadic type `m a` using the current monad type context.
+/// Build a monadic type `m a` from a block's monad meta `monad_ty` and a
+/// statement's inner type `inner`.
 ///
-/// If we're in a do-block (monad_type is set), uses that monad type.
-/// Otherwise, falls back to IO for backward compatibility (M1 limitation).
-/// See #176 for the correct generic approach.
-fn monadTy(ctx: *InferCtx, inner: *const HType) std.mem.Allocator.Error!*HType {
-    if (ctx.monad_type) |m| {
-        // Use the current monad type — construct `AppTy(m, inner)`.
-        //
-        // Both components are shared by *pointer*, never copied.  A copy of
-        // `inner` would sever the metavar chain: unifying `IO Int` with
-        // `m a` would then bind the copy's `ref` and leave the statement's
-        // own type an unsolved meta, so a class constraint over it (`Show a`
-        // in `do { x <- act; print x }`) never resolves and the desugarer
-        // emits a dictionary-less, unsaturated method call (#926).  Callers
-        // already hand a distinct `inner` node per statement.
-        return ctx.alloc_ty(HType{ .AppTy = .{
-            .head = m,
-            .arg = inner,
-        } });
-    } else {
-        // Fallback to IO for backward compatibility (M1)
-        const args = try ctx.alloc.dupe(HType, &.{ctx.conArgIndirection(@constCast(inner))});
-        return ctx.alloc_ty(HType{ .Con = .{ .name = Known.Type.IO, .args = args } });
-    }
+/// `monad_ty` is allocated fresh per `.Do` node by the caller (#938).  Both
+/// components are shared by *pointer*, never copied.  A copy of `inner` would
+/// sever the metavar chain: unifying `IO Int` with `m a` would then bind the
+/// copy's `ref` and leave the statement's own type an unsolved meta, so a
+/// class constraint over it (`Show a` in `do { x <- act; print x }`) never
+/// resolves and the desugarer emits a dictionary-less, unsaturated method call
+/// (#926).  Callers already hand a distinct `inner` node per statement.
+fn monadTy(ctx: *InferCtx, monad_ty: *HType, inner: *const HType) std.mem.Allocator.Error!*HType {
+    return ctx.alloc_ty(HType{ .AppTy = .{
+        .head = monad_ty,
+        .arg = inner,
+    } });
 }
 
 /// Key span for a do-block's `Monad m` constraint.
@@ -5062,6 +5037,139 @@ test "infer: let-binding with type signature uses signature" {
     // Result should be Int
     try testing.expect(chased == .Con);
     try testing.expectEqualStrings("Int", chased.Con.name.base);
+}
+
+// ── Do-notation monad metavariables (#938) ───────────────────────────────
+
+test "infer: nested do-blocks of different monads use independent monad metas (#938)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = try TyEnv.init(alloc);
+    defer env.deinit();
+    var mv = MetaVarSupply{};
+    var us = UniqueSupply{};
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    var ctx = makeCtx(&arena, &env, &mv, &us, &diags);
+
+    // Maybe Int and IO ()
+    const maybe_int_ty = try ctx.alloc_ty(HType{ .Con = .{
+        .name = Known.Type.Maybe,
+        .args = try alloc.dupe(HType, &.{intTy()}),
+    } });
+    const io_unit_ty = try ctx.alloc_ty(HType{ .Con = .{
+        .name = Known.Type.IO,
+        .args = try alloc.dupe(HType, &.{HType{ .Con = .{ .name = Known.Type.Unit, .args = &.{} } }}),
+    } });
+
+    // ioUse :: Maybe Int -> IO ()
+    const io_use_name = testName("ioUse", 19380);
+    try env.bindMono(io_use_name, HType{ .Fun = .{ .arg = maybe_int_ty, .res = io_unit_ty } });
+
+    // justAct :: Maybe Int
+    const just_act_name = testName("justAct", 19381);
+    try env.bindMono(just_act_name, maybe_int_ty.*);
+
+    // retMaybe :: Int -> Maybe Int
+    const ret_maybe_name = testName("retMaybe", 19382);
+    const ret_arg_ty = try ctx.alloc_ty(intTy());
+    const ret_res_ty = try ctx.alloc_ty(maybe_int_ty.*);
+    try env.bindMono(ret_maybe_name, HType{ .Fun = .{ .arg = ret_arg_ty, .res = ret_res_ty } });
+
+    // Inner block: do { x <- justAct; retMaybe x }
+    const x_name = testName("x", 19383);
+    const inner_gen = RStmt{ .Generator = .{
+        .pat = .{ .Var = .{ .name = x_name, .span = testSpan() } },
+        .expr = .{ .Var = .{ .name = just_act_name, .span = testSpan() } },
+    } };
+    const x_var = RExpr{ .Var = .{ .name = x_name, .span = testSpan() } };
+    const ret_maybe_var = RExpr{ .Var = .{ .name = ret_maybe_name, .span = testSpan() } };
+    const ret_call = RExpr{ .App = .{ .fn_expr = &ret_maybe_var, .arg_expr = &x_var } };
+    const inner_stmts = [_]RStmt{ inner_gen, .{ .Stmt = ret_call } };
+    const inner_do = RExpr{ .Do = .{
+        .stmts = &inner_stmts,
+        .bind_name = testName("inner>>=", 19384),
+        .then_name = testName("inner>>", 19385),
+        .evidence_unique = testName("doInner", 19386).unique,
+    } };
+
+    // Outer block: do { ioUse (do { x <- justAct; retMaybe x }) }
+    const io_use_var = RExpr{ .Var = .{ .name = io_use_name, .span = testSpan() } };
+    const outer_call = RExpr{ .App = .{ .fn_expr = &io_use_var, .arg_expr = &inner_do } };
+    const outer_stmts = [_]RStmt{.{ .Stmt = outer_call }};
+    const outer_do = RExpr{ .Do = .{
+        .stmts = &outer_stmts,
+        .bind_name = testName("outer>>=", 19387),
+        .then_name = testName("outer>>", 19388),
+        .evidence_unique = testName("doOuter", 19389).unique,
+    } };
+
+    const ty = try infer(&ctx, outer_do);
+
+    try testing.expect(!diags.hasErrors());
+    const outer_ty = ty.chase();
+    try testing.expect(outer_ty == .AppTy);
+    const monad = outer_ty.AppTy.head.chase();
+    try testing.expect(monad == .Con);
+    try testing.expectEqualStrings("IO", monad.Con.name.base);
+    const elem = outer_ty.AppTy.arg.chase();
+    try testing.expect(elem == .Con);
+    try testing.expectEqualStrings("()", elem.Con.name.base);
+}
+
+test "infer: do-block statements still share one monad meta (#938)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = try TyEnv.init(alloc);
+    defer env.deinit();
+    var mv = MetaVarSupply{};
+    var us = UniqueSupply{};
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    var ctx = makeCtx(&arena, &env, &mv, &us, &diags);
+
+    const maybe_int_ty = try ctx.alloc_ty(HType{ .Con = .{
+        .name = Known.Type.Maybe,
+        .args = try alloc.dupe(HType, &.{intTy()}),
+    } });
+    const io_int_ty = try ctx.alloc_ty(HType{ .Con = .{
+        .name = Known.Type.IO,
+        .args = try alloc.dupe(HType, &.{intTy()}),
+    } });
+
+    const just_int_name = testName("justInt", 19400);
+    try env.bindMono(just_int_name, maybe_int_ty.*);
+    const io_int_name = testName("ioInt", 19401);
+    try env.bindMono(io_int_name, io_int_ty.*);
+
+    const x_name = testName("x", 19402);
+    const y_name = testName("y", 19403);
+    const stmts = [_]RStmt{
+        .{ .Generator = .{
+            .pat = .{ .Var = .{ .name = x_name, .span = testSpan() } },
+            .expr = .{ .Var = .{ .name = just_int_name, .span = testSpan() } },
+        } },
+        .{ .Generator = .{
+            .pat = .{ .Var = .{ .name = y_name, .span = testSpan() } },
+            .expr = .{ .Var = .{ .name = io_int_name, .span = testSpan() } },
+        } },
+    };
+    const do_expr = RExpr{ .Do = .{
+        .stmts = &stmts,
+        .bind_name = testName("shared>>=", 19404),
+        .then_name = testName("shared>>", 19405),
+        .evidence_unique = testName("doShared", 19406).unique,
+    } };
+
+    _ = try infer(&ctx, do_expr);
+
+    try testing.expect(diags.hasErrors());
 }
 
 test "infer: let-binding with polymorphic signature works" {
