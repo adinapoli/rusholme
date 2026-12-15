@@ -150,8 +150,8 @@
 | [#292](https://github.com/adinapoli/rusholme/issues/292) | Research: Evaluate CLI argument parsing libraries (zig-clap, yazap, zli) | — | :green_circle: |
 | [#295](https://github.com/adinapoli/rusholme/issues/295) | Research: Evaluate alternative allocators for compilation phases | — | :white_circle: |
 | [#971](https://github.com/adinapoli/rusholme/issues/971) | Update to Zig 0.17 | — | :white_circle: |
-| [#978](https://github.com/adinapoli/rusholme/issues/978) | Add per-suite test steps and a working -Dtest-filter to build.zig | — | :yellow_circle: |
-| [#980](https://github.com/adinapoli/rusholme/issues/980) | cli-e2e and wasm-e2e results stay cached after rhc/repl.wasm change (stale passes) | — | :yellow_circle: |
+| [#978](https://github.com/adinapoli/rusholme/issues/978) | Add per-suite test steps and a working -Dtest-filter to build.zig | — | :green_circle: |
+| [#980](https://github.com/adinapoli/rusholme/issues/980) | cli-e2e and wasm-e2e results stay cached after rhc/repl.wasm change (stale passes) | — | :green_circle: |
 
 ### Epic [#3](https://github.com/adinapoli/rusholme/issues/3): Structured Error Diagnostics
 
@@ -471,11 +471,11 @@
 | [#925](https://github.com/adinapoli/rusholme/issues/925) | Higher-kinded user class: showing a method result fails to link (`dict$Show_0`) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#934](https://github.com/adinapoli/rusholme/issues/934) | CoreType cannot represent type-variable application (needs AppTy for higher-kinded classes) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#925](https://github.com/adinapoli/rusholme/issues/925) | :green_circle: |
 | [#926](https://github.com/adinapoli/rusholme/issues/926) | Expose the Functor/Applicative/Monad hierarchy — `>>=` not in scope, `do` only works for IO (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889), [#934](https://github.com/adinapoli/rusholme/issues/934) | :green_circle: |
-| [#938](https://github.com/adinapoli/rusholme/issues/938) | Nested do-blocks of different monads share one monad metavariable (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :white_circle: |
+| [#938](https://github.com/adinapoli/rusholme/issues/938) | Nested do-blocks of different monads share one monad metavariable (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :yellow_circle: |
 | [#939](https://github.com/adinapoli/rusholme/issues/939) | IO action values are memoised — running the same action twice performs its effect once (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :green_circle: |
 | [#940](https://github.com/adinapoli/rusholme/issues/940) | `pure` through a dictionary parameter drops its argument (higher-kinded class from another module) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :white_circle: |
 | [#941](https://github.com/adinapoli/rusholme/issues/941) | do-notation at IO bypasses `instance Monad IO` in favour of structural GRIN sequencing (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
-| [#943](https://github.com/adinapoli/rusholme/issues/943) | Do-block tail action values are never performed (`main = do { act }` runs nothing) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
+| [#943](https://github.com/adinapoli/rusholme/issues/943) | Do-block tail action values are never performed (`main = do { act }` runs nothing) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :yellow_circle: |
 | [#944](https://github.com/adinapoli/rusholme/issues/944) | Action values returned from functions are consumed by the return-site force (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
 | [#947](https://github.com/adinapoli/rusholme/issues/947) | Pure payload inside a multiply-performed IO action is recomputed on every perform (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
 | [#927](https://github.com/adinapoli/rusholme/issues/927) | No `Show` instance for tuples — `print (x, y)` does not compile (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
@@ -487,12 +487,12 @@
 | [#951](https://github.com/adinapoli/rusholme/issues/951) | `Eq` and `Ord` have no default methods — every instance must define all of them (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
 | [#952](https://github.com/adinapoli/rusholme/issues/952) | No `Eq`/`Ord` instances for lists, `Maybe`, `Either`, `Ordering` or tuples (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#951](https://github.com/adinapoli/rusholme/issues/951), [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
 | [#954](https://github.com/adinapoli/rusholme/issues/954) | `foldl'` is not strict — there is no `seq` primop and bang patterns are discarded (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928) | :white_circle: |
-| [#972](https://github.com/adinapoli/rusholme/issues/972) | `div`/`mod` truncate toward zero instead of negative infinity (H2010 §6.4.2) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :white_circle: |
+| [#972](https://github.com/adinapoli/rusholme/issues/972) | `div`/`mod` truncate toward zero instead of negative infinity (H2010 §6.4.2) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :yellow_circle: |
 | [#958](https://github.com/adinapoli/rusholme/issues/958) | parser: a tuple whose first component is an infix application fails to parse (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#962](https://github.com/adinapoli/rusholme/issues/962) | Instances are identified by line/column only, so instances in different modules collide (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889) | :green_circle: |
 | [#961](https://github.com/adinapoli/rusholme/issues/961) | Parse errors are discarded by the multi-module parse phase, surfacing as misleading downstream errors | — | :green_circle: |
 | [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :white_circle: |
-| [#973](https://github.com/adinapoli/rusholme/issues/973) | REPL boot set omits Data.Char: a `Data.List → Data.Char` import silently drops the whole module (`++` unknown) (found while implementing [#970](https://github.com/adinapoli/rusholme/issues/970)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :white_circle: |
+| [#973](https://github.com/adinapoli/rusholme/issues/973) | REPL boot set omits Data.Char: a `Data.List → Data.Char` import silently drops the whole module (`++` unknown) (found while implementing [#970](https://github.com/adinapoli/rusholme/issues/970)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :yellow_circle: |
 | [#767](https://github.com/adinapoli/rusholme/issues/767) | ccall: derive C signatures from declared Haskell types (drop RTS symbol allowlist) | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
 | [#787](https://github.com/adinapoli/rusholme/issues/787) | rts: growable shadow-stack buffer (replace fixed 8 MB cap) | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
 | [#789](https://github.com/adinapoli/rusholme/issues/789) | backend: emit shadow-stack tracking in __rhc_force and __rhc_apply helpers | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
@@ -506,6 +506,7 @@
 | [#817](https://github.com/adinapoli/rusholme/issues/817) | Generalise return-value unboxing: CPR-only workers, Bool/enum results, product CPR | — | :white_circle: |
 | [#840](https://github.com/adinapoli/rusholme/issues/840) | Cache-only codegen blocked by tag-registry / __rhc_force coverage of cached modules | [#815](https://github.com/adinapoli/rusholme/issues/815) | :white_circle: |
 | [#908](https://github.com/adinapoli/rusholme/issues/908) | REPL incremental codegen cannot dispatch Lam-bodied dictionary methods for boot-defined dictionaries | — | :white_circle: |
+| [#976](https://github.com/adinapoli/rusholme/issues/976) | backend: division by zero is unchecked on native (garbage / SIGFPE / SIGSEGV instead of an error) | — | :white_circle: |
 
 ### Epic [#515](https://github.com/adinapoli/rusholme/issues/515): Support Laziness (Call-by-Need Evaluation)
 
@@ -704,6 +705,7 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#514](https://github.com/adinapoli/rusholme/issues/514) | Show type error diagnostics in REPL :type command | [#75](https://github.com/adinapoli/rusholme/issues/75) | :green_circle: |
 | [#499](https://github.com/adinapoli/rusholme/issues/499) | Browser REPL: multiline :{ / :} blocks not working like native CLI | — | :white_circle: |
 | [#506](https://github.com/adinapoli/rusholme/issues/506) | Simple anonymous lambda application doesn't work in the REPL | — | :white_circle: |
+| [#977](https://github.com/adinapoli/rusholme/issues/977) | REPL segfaults on higher-order expressions (`map (*2)`, `maybe 0 id`, `flip const 1 2`) | — | :white_circle: |
 
 ### Epic: Multi-Backend Architecture
 
