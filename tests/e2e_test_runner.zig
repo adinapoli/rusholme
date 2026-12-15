@@ -312,6 +312,14 @@ test "e2e: e2e_926_control_monad (#926)" {
     try testE2e(std.testing.allocator, "e2e_926_control_monad");
 }
 
+test "e2e: e2e_940_pure_dict_param (#940)" {
+    try testE2e(std.testing.allocator, "e2e_940_pure_dict_param");
+}
+
+test "e2e: e2e_940_pure_eta_instance (#940)" {
+    try testE2e(std.testing.allocator, "e2e_940_pure_eta_instance");
+}
+
 test "e2e: e2e_938_nested_do_monads (#938)" {
     try testE2e(std.testing.allocator, "e2e_938_nested_do_monads");
 }

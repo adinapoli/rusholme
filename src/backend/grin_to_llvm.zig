@@ -1107,7 +1107,7 @@ pub const GrinTranslator = struct {
             .Return => |v| switch (v) {
                 .ValTag => true,
                 .Lit => |lit| lit == .Int or lit == .Char or lit == .Bool,
-                // `pure x` re-binds x — immediate-ness carries over.
+                // Immediate-ness carries over from a bound variable.
                 .Var => |vr| self.imm_vars.contains(vr.unique.value),
                 else => false,
             },
@@ -2133,9 +2133,6 @@ pub const GrinTranslator = struct {
                 else => false,
             },
             .App => |app| blk: {
-                // `pure` passes its argument through unevaluated.
-                if (std.mem.eql(u8, app.name.base, "pure"))
-                    break :blk app.args.len > 0 and self.valYieldsWhnf(app.args[0]);
                 if (PrimOpMapping.lookup(app.name)) |m|
                     // Integer instructions yield a tagged immediate; float
                     // instructions yield a boxed Float node; showDouble yields
@@ -2332,14 +2329,6 @@ pub const GrinTranslator = struct {
         args: []const grin.Val,
         result_name: []const u8,
     ) TranslationError!?llvm.Value {
-        if (std.mem.eql(u8, name.base, "pure")) {
-            // `pure` is a no-op in M1 — the argument is the value.
-            if (args.len > 0) {
-                return try self.translateValToLlvm(args[0]);
-            }
-            return null;
-        }
-
         // Intercept the GRIN-level `runIO` stub (unique 9997): perform a
         // first-class IO action value by evaluating it **without** updating
         // the thunk, so repeated performances re-run the effect (#939, see
@@ -2703,8 +2692,6 @@ pub const GrinTranslator = struct {
     }
 
     fn translateApp(self: *GrinTranslator, name: grin.Name, args: []const grin.Val) TranslationError!void {
-        if (std.mem.eql(u8, name.base, "pure")) return;
-
         // Intercept the GRIN-level `runIO` stub (unique 9997) — see above.
         if (isRunIOStub(name)) {
             if (args.len >= 1) {
