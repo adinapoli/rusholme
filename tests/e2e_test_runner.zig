@@ -584,3 +584,43 @@ test "e2e: e2e_952_eq_ord_instances (#951, #952)" {
 test "e2e: e2e_970_prelude_breadth (#970)" {
     try testE2e(std.testing.allocator, "e2e_970_prelude_breadth");
 }
+
+test "e2e: e2e_976_div_zero_const (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_div_zero_const");
+}
+
+test "e2e: e2e_976_mod_zero_const (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_mod_zero_const");
+}
+
+test "e2e: e2e_976_quot_zero_const (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_quot_zero_const");
+}
+
+test "e2e: e2e_976_rem_zero_const (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_rem_zero_const");
+}
+
+test "e2e: e2e_976_div_zero_runtime (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_div_zero_runtime");
+}
+
+test "e2e: e2e_976_mod_zero_runtime (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_mod_zero_runtime");
+}
+
+test "e2e: e2e_976_quot_zero_runtime (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_quot_zero_runtime");
+}
+
+test "e2e: e2e_976_rem_zero_runtime (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_rem_zero_runtime");
+}
+
+test "e2e: e2e_976_div_zero_lazy (#976)" {
+    try testE2e(std.testing.allocator, "e2e_976_div_zero_lazy");
+}
+
+test "e2e: e2e_976_div_zero_runtime -O0 (#976)" {
+    try testE2eOpt(std.testing.allocator, "e2e_976_div_zero_runtime", "-O0");
+}

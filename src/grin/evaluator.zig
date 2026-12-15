@@ -1088,7 +1088,7 @@ pub const GrinEvaluator = struct {
             return switch (err) {
                 RtEvalError.ArityMismatch => error.ArityMismatch,
                 RtEvalError.TypeError => error.TypeMismatch,
-                RtEvalError.DivisionByZero => error.TypeMismatch,
+                RtEvalError.DivisionByZero => error.DivisionByZero,
                 RtEvalError.RuntimeError => error.PatternMatchFailure,
                 else => error.TypeMismatch,
             };
@@ -1323,6 +1323,7 @@ pub const EvalError = error{
     TypeMismatch,
     ArityMismatch,
     PatternMatchFailure,
+    DivisionByZero,
 } || Allocator.Error || std.mem.Allocator.Error;
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -2832,6 +2833,40 @@ test "eval: (>>=) applies continuation to action result" {
 
     const result = try evaluator.eval(body);
     try testing.expectEqual(@as(i64, 42), result.Lit.Int);
+}
+
+test "eval: quot_Int/rem_Int by zero propagate DivisionByZero (#976)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const args = [_]ast.Val{
+        .{ .Lit = .{ .Int = 7 } },
+        .{ .Lit = .{ .Int = 0 } },
+    };
+    const defs = try alloc.alloc(ast.Def, 0);
+    const program = ast.Program{
+        .defs = defs,
+        .field_types = .{},
+        .arities = .{},
+    };
+
+    var evaluator = try GrinEvaluator.init(testing.allocator, &program, testing.io);
+    defer evaluator.deinit();
+
+    const quot_body = try alloc.create(ast.Expr);
+    quot_body.* = .{ .App = .{
+        .name = testName("quot_Int", 105),
+        .args = &args,
+    } };
+    try testing.expectError(EvalError.DivisionByZero, evaluator.eval(quot_body));
+
+    const rem_body = try alloc.create(ast.Expr);
+    rem_body.* = .{ .App = .{
+        .name = testName("rem_Int", 106),
+        .args = &args,
+    } };
+    try testing.expectError(EvalError.DivisionByZero, evaluator.eval(rem_body));
 }
 
 test "eval: (>>) arity mismatch" {

@@ -60,7 +60,10 @@ Backend PrimOps fall into three lowering shapes:
   Pure LLVM `add` / `icmp` / `getelementptr` sequences. They have no
   intermediate `rts_alloc` calls, so there is no collection point
   inside the PrimOp, and the `*Node` SSAs the lowering loads are
-  unchanged after it completes.
+  unchanged after it completes. Checked integer division/remainder
+  (#976) keeps this contract: it emits a zero-divisor compare and
+  branch whose cold error block calls non-allocating, terminating
+  `rts_error`; there is no `rts_alloc` or GC safepoint on either path.
 
 - **Wrappers around `rts_alloc`** (`wrapComparisonAsBool`, the
   comparison-result boxing path, plus the `Pure ConstTagNode` / `Pure
