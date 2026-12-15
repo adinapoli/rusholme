@@ -856,6 +856,10 @@ pub fn build(b: *std.Build) void {
     const run_cli_e2e_tests = std.Build.Step.Run.create(b, "run test cli-e2e-tests");
     run_cli_e2e_tests.addArtifactArg(cli_e2e_tests);
     run_cli_e2e_tests.expectExitCode(0);
+    // The suite drives the installed `rhc` (and the `lib/` sources it reads)
+    // as a subprocess, none of which is part of this step's cache key, so a
+    // cached result would outlive compiler changes (#980). Always run it.
+    run_cli_e2e_tests.has_side_effects = true;
 
     // WASM REPL end-to-end tests — spawn wasmtime with
     // repl.wasm and exercise the JSON-RPC protocol.
@@ -874,6 +878,9 @@ pub fn build(b: *std.Build) void {
     const run_wasm_e2e_tests = std.Build.Step.Run.create(b, "run test wasm-e2e-tests");
     run_wasm_e2e_tests.addArtifactArg(wasm_e2e_tests);
     run_wasm_e2e_tests.expectExitCode(0);
+    // Same as cli-e2e: `repl.wasm` is exercised at runtime but is not part of
+    // the cache key, so the step must not be cached (#980).
+    run_wasm_e2e_tests.has_side_effects = true;
 
     // Diagnostic step — reports per-file parser errors for failing tests.
     // Usage: zig build diag
