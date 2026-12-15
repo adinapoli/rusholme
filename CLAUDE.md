@@ -124,8 +124,11 @@ zig build
 # Run all tests
 zig build test --summary all
 
-# Run a specific test (when available)
-zig build test -- --test-filter "test name"
+# Run one suite (`zig build --help` lists every test-* step)
+zig build test-e2e --summary all
+
+# Run only the tests whose name contains a substring (repeatable)
+zig build test-e2e -Dtest-filter=e2e_011 --summary all
 ```
 
 The project uses a Nix flake for dependencies. If `zig` is not on PATH, use:

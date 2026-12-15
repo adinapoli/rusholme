@@ -25,11 +25,15 @@ zig build test
 # Run tests with verbose output
 zig build test --summary all
 
-# Run a specific test
-zig build test -- --test-filter "test name"
+# Run one suite (zig build --help lists them all): test-unit, test-exe,
+# test-golden, test-parser, test-compile-fail, test-runtime, test-rts-unit,
+# test-e2e, test-prelude, test-repl, test-cli-e2e, test-wasm-e2e, test-pkg-cmd
+zig build test-e2e --summary all
 
-# Run tests for the library module only
-zig build test-lib
+# Run only the tests whose name contains a substring (repeatable flag).
+# Each e2e and prelude program is its own test, so this selects single programs.
+zig build test-e2e -Dtest-filter=e2e_011 --summary all
+zig build test -Dtest-filter="SourceSpan.merge"
 ```
 
 ### Test Conventions
@@ -42,7 +46,7 @@ zig build test-lib
 #### Naming
 
 - Test names should be descriptive: `test "SourceSpan.merge combines spans correctly"`
-- Use `--test-filter` to run specific tests by pattern match
+- Use `-Dtest-filter=<substring>` to run specific tests by name
 
 #### Running Tests
 
