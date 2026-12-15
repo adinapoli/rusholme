@@ -679,11 +679,24 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
+    // `-Dtest-filter=<substring>` keeps only the tests whose name contains the
+    // substring; repeat the flag to keep several. It is baked into every test
+    // binary below at compile time, so it also works for the suites whose run
+    // steps bypass the test-runner protocol (REPL, CLI and WASM e2e). Each e2e
+    // and prelude program is its own `test`, so this can select single programs.
+    // `zig build test -- --test-filter` does not work: `b.args` only reaches `run`.
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Only run tests whose name contains this substring (repeatable)",
+    ) orelse &.{};
+
     // Creates an executable that will run `test` blocks from the provided module.
     // Here `mod` needs to define a target, which is why earlier we made sure to
     // set the releative field.
     const mod_tests = b.addTest(.{
         .root_module = mod,
+        .filters = test_filters,
     });
 
     // A run step that will run the test executable.
@@ -694,6 +707,7 @@ pub fn build(b: *std.Build) void {
     // hence why we have to create two separate ones.
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
+        .filters = test_filters,
     });
 
     // A run step that will run the second test executable.
@@ -708,6 +722,7 @@ pub fn build(b: *std.Build) void {
     const golden_tests = b.addTest(.{
         .name = "golden-tests",
         .root_module = golden_test_module,
+        .filters = test_filters,
     });
     const run_golden_tests = b.addRunArtifact(golden_tests);
 
@@ -720,6 +735,7 @@ pub fn build(b: *std.Build) void {
     const parser_tests = b.addTest(.{
         .name = "parser-tests",
         .root_module = parser_test_module,
+        .filters = test_filters,
     });
     const run_parser_tests = b.addRunArtifact(parser_tests);
 
@@ -735,6 +751,7 @@ pub fn build(b: *std.Build) void {
     const compile_fail_tests = b.addTest(.{
         .name = "compile-fail-tests",
         .root_module = compile_fail_test_module,
+        .filters = test_filters,
     });
     const run_compile_fail_tests = b.addRunArtifact(compile_fail_tests);
 
@@ -748,6 +765,7 @@ pub fn build(b: *std.Build) void {
     const runtime_tests = b.addTest(.{
         .name = "runtime-tests",
         .root_module = runtime_test_module,
+        .filters = test_filters,
     });
     const run_runtime_tests = b.addRunArtifact(runtime_tests);
 
@@ -760,6 +778,7 @@ pub fn build(b: *std.Build) void {
     const rts_unit_tests = b.addTest(.{
         .name = "rts-unit-tests",
         .root_module = runtime_mod,
+        .filters = test_filters,
     });
     const run_rts_unit_tests = b.addRunArtifact(rts_unit_tests);
 
@@ -777,6 +796,7 @@ pub fn build(b: *std.Build) void {
     const e2e_tests = b.addTest(.{
         .name = "e2e-tests",
         .root_module = e2e_test_module,
+        .filters = test_filters,
     });
     // e2e tests must run after `rhc` is installed so the binary exists.
     e2e_tests.step.dependOn(b.getInstallStep());
@@ -793,6 +813,7 @@ pub fn build(b: *std.Build) void {
     const prelude_tests = b.addTest(.{
         .name = "prelude-tests",
         .root_module = prelude_test_module,
+        .filters = test_filters,
     });
     prelude_tests.step.dependOn(b.getInstallStep());
     const run_prelude_tests = b.addRunArtifact(prelude_tests);
@@ -806,6 +827,7 @@ pub fn build(b: *std.Build) void {
     const repl_tests = b.addTest(.{
         .name = "repl-tests",
         .root_module = repl_test_module,
+        .filters = test_filters,
     });
     // REPL tests JIT-compile and execute code that writes directly to fd 1
     // via the RTS (rts_putStrLn). This bypasses the Zig test runner's IPC
@@ -826,6 +848,7 @@ pub fn build(b: *std.Build) void {
     const cli_e2e_tests = b.addTest(.{
         .name = "cli-e2e-tests",
         .root_module = cli_e2e_module,
+        .filters = test_filters,
     });
     // CLI e2e tests need the rhc binary built first.
     cli_e2e_tests.step.dependOn(b.getInstallStep());
@@ -843,6 +866,7 @@ pub fn build(b: *std.Build) void {
     const wasm_e2e_tests = b.addTest(.{
         .name = "wasm-e2e-tests",
         .root_module = wasm_e2e_module,
+        .filters = test_filters,
     });
     // WASM e2e tests need repl.wasm built first.
     wasm_e2e_tests.step.dependOn(b.getInstallStep());
@@ -874,26 +898,40 @@ pub fn build(b: *std.Build) void {
     const pkg_cmd_tests = b.addTest(.{
         .name = "pkg-cmd-tests",
         .root_module = pkg_cmd_test_module,
+        .filters = test_filters,
     });
     const run_pkg_cmd_tests = b.addRunArtifact(pkg_cmd_tests);
 
-    // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
-    const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_golden_tests.step);
-    test_step.dependOn(&run_parser_tests.step);
-    test_step.dependOn(&run_compile_fail_tests.step);
-    test_step.dependOn(&run_runtime_tests.step);
-    test_step.dependOn(&run_rts_unit_tests.step);
-    test_step.dependOn(&run_e2e_tests.step);
-    test_step.dependOn(&run_prelude_tests.step);
-    test_step.dependOn(&run_repl_tests.step);
-    test_step.dependOn(&run_cli_e2e_tests.step);
-    test_step.dependOn(&run_wasm_e2e_tests.step);
-    test_step.dependOn(&run_pkg_cmd_tests.step);
+    // Every suite gets its own `test-<name>` step so a change can be checked
+    // against the suites it touches without paying for the whole run; `test`
+    // still runs them all, in parallel since no run step depends on another.
+    const TestSuite = struct {
+        name: []const u8,
+        description: []const u8,
+        run: *std.Build.Step.Run,
+    };
+    const test_suites = [_]TestSuite{
+        .{ .name = "unit", .description = "Run the library's unit tests", .run = run_mod_tests },
+        .{ .name = "exe", .description = "Run the rhc executable's unit tests", .run = run_exe_tests },
+        .{ .name = "golden", .description = "Run the golden (snapshot) tests", .run = run_golden_tests },
+        .{ .name = "parser", .description = "Run the parser conformance tests", .run = run_parser_tests },
+        .{ .name = "compile-fail", .description = "Run the post-parser compile-failure tests", .run = run_compile_fail_tests },
+        .{ .name = "runtime", .description = "Run the RTS integration tests", .run = run_runtime_tests },
+        .{ .name = "rts-unit", .description = "Run the RTS submodules' unit tests", .run = run_rts_unit_tests },
+        .{ .name = "e2e", .description = "Run the end-to-end compile-and-run tests", .run = run_e2e_tests },
+        .{ .name = "prelude", .description = "Run the Prelude regression suite", .run = run_prelude_tests },
+        .{ .name = "repl", .description = "Run the REPL tests", .run = run_repl_tests },
+        .{ .name = "cli-e2e", .description = "Run the CLI REPL end-to-end tests", .run = run_cli_e2e_tests },
+        .{ .name = "wasm-e2e", .description = "Run the WASM REPL end-to-end tests", .run = run_wasm_e2e_tests },
+        .{ .name = "pkg-cmd", .description = "Run the rhc-pkg command tests", .run = run_pkg_cmd_tests },
+    };
+
+    const test_step = b.step("test", "Run all test suites");
+    for (test_suites) |suite| {
+        const suite_step = b.step(b.fmt("test-{s}", .{suite.name}), suite.description);
+        suite_step.dependOn(&suite.run.step);
+        test_step.dependOn(&suite.run.step);
+    }
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
