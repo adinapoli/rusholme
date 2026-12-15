@@ -151,6 +151,7 @@
 | [#295](https://github.com/adinapoli/rusholme/issues/295) | Research: Evaluate alternative allocators for compilation phases | — | :white_circle: |
 | [#971](https://github.com/adinapoli/rusholme/issues/971) | Update to Zig 0.17 | — | :white_circle: |
 | [#978](https://github.com/adinapoli/rusholme/issues/978) | Add per-suite test steps and a working -Dtest-filter to build.zig | — | :yellow_circle: |
+| [#980](https://github.com/adinapoli/rusholme/issues/980) | cli-e2e and wasm-e2e results stay cached after rhc/repl.wasm change (stale passes) | — | :yellow_circle: |
 
 ### Epic [#3](https://github.com/adinapoli/rusholme/issues/3): Structured Error Diagnostics
 
