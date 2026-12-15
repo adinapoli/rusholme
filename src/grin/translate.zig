@@ -254,6 +254,12 @@ const run_io_name: GrinName = .{ .base = "runIO", .unique = .{ .value = 9997 } }
 /// A translated action that is just `Return(v)` produced no effect on its own:
 /// `v` is the action, not its result.  Route it through `runIO`.  Anything
 /// else is already a computation (a call, a bind chain) and runs as-is.
+///
+/// This wraps the operands that structural `>>`/`>>=` actually execute.  A
+/// tail action value is not wrapped here: the backend's native-main entry
+/// wrapper performs `main`'s final IO value (#943).  A do-block tail in any
+/// other function is still consumed by the destructive return-site force
+/// (tracked in #944).
 fn performAction(ctx: *TranslateCtx, action: *GrinExpr) std.mem.Allocator.Error!*GrinExpr {
     const val = switch (action.*) {
         .Return => |v| v,
@@ -1030,6 +1036,13 @@ fn translateApp(ctx: *TranslateCtx, app_expr: *const CoreExpr) anyerror!*GrinExp
                 const rhs_core = args.items[0]; // second argument (b)
 
                 const lhs_grin = try performAction(ctx, try translateExpr(ctx, lhs_core));
+                // The tail `rhs` is translated as an expression, not wrapped
+                // in `performAction`: an inline action executes structurally,
+                // while a bare action value in tail position is performed by
+                // the consumer — at the program boundary, the backend's
+                // native-main entry wrapper performs `main`'s final IO value
+                // (#943).  Wrapping the rhs here is option (b) of #943, which
+                // #941 (do at IO through `instance Monad IO`) will rewrite.
                 const rhs_grin = try translateExpr(ctx, rhs_core);
 
                 const discard = try ctx.freshName("_seq");

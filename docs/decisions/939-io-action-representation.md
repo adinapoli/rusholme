@@ -98,6 +98,25 @@ The calling-convention contract, extending `003-calling-convention.md`:
   structural bind — the new representation makes that force repeatable
   instead of removing it.
 
+### Program entry
+
+A do block's final action is a *value*, not a continuation that `>>` executes
+structurally: `main = do { let act = putStrLn "x"; act }` translates to
+`perform (lhs) >> Return(act)`. Structural sequencing only performs the
+left-hand action, so the tail action must be consumed at the program boundary.
+The native-main entry wrapper in `src/backend/grin_to_llvm.zig` therefore
+translates `main`'s body to its final value and performs any pointer-typed
+result with `__rhc_perform` before returning 0 — the Rusholme analogue of GHC's
+RTS applying `main` to `RealWorld#` (#943, option (a)). An inline tail that
+already executed is WHNF by the time the wrapper sees it, so the
+non-destructive perform is a no-op for it.
+
+Option (b) — wrapping the rhs of structural `>>`/`>>=` in `performAction` — was
+rejected: `>>` and `>>=` *construct* an action rather than execute their
+right-hand side, and #941 re-homes do-notation at IO through
+`instance Monad IO`, whose instance method returns the tail as a value that
+this entry perform consumes.
+
 ## Consequences and known corners
 
 - **`sequence_ acts; sequence_ acts` runs the effect twice** — the thunk is

@@ -1869,22 +1869,30 @@ pub const GrinTranslator = struct {
                 }
             }
         } else {
-            try self.translateExpr(def.body);
-            // Emit the terminator based on return type — only if the current
-            // block does not already have one (a Return expr may have emitted it).
+            // Native `main` (is_entry and !is_repl_entry).
+            //
+            // `main :: IO ()` is a value: its body evaluates to the final IO
+            // action left in tail position of the do block.  Structural
+            // `>>`/`>>=` only perform the left-hand actions; the tail is a
+            // value (usually a bare variable bound to an action thunk) and is
+            // performed here at the program entry — the Rusholme analogue of
+            // GHC's RTS applying `main` to `RealWorld#` (#943, see
+            // docs/decisions/939-io-action-representation.md).  An inline
+            // tail that already executed is WHNF here, so the non-destructive
+            // perform is a no-op for it; an unexecuted action thunk is
+            // entered.  `translateReturn`'s native-main guard remains as a
+            // backstop for a pointer value reaching a terminator emitted
+            // mid-body.
+            const main_val = try self.translateExprToValue(def.body, "main_action");
             const current_bb = c.LLVMGetInsertBlock(self.builder);
             if (current_bb != null and c.LLVMGetBasicBlockTerminator(current_bb) == null) {
-                if (is_repl_entry) {
-                    // REPL entry point: return a Unit heap node so
-                    // formatJitResult can distinguish unit from boolean False.
-                    const unit_ptr3 = self.buildUnitNode();
-                    self.buildRetWithShadowRestore(c.LLVMBuildPtrToInt(self.builder, unit_ptr3, llvm.i64Type(), "unit_i64"));
-                } else if (is_entry) {
-                    // Native main: return 0 (success exit code, C ABI).
-                    self.buildRetWithShadowRestore(c.LLVMConstInt(llvm.i32Type(), 0, 0));
-                } else {
-                    self.buildRetVoidWithShadowRestore();
+                if (main_val) |val| {
+                    if (c.LLVMGetTypeKind(c.LLVMTypeOf(val)) == c.LLVMPointerTypeKind) {
+                        _ = self.callPerformIfNeeded(val);
+                    }
                 }
+                // Native main: return 0 (success exit code, C ABI).
+                self.buildRetWithShadowRestore(c.LLVMConstInt(llvm.i32Type(), 0, 0));
             }
         }
     }
@@ -4116,10 +4124,11 @@ pub const GrinTranslator = struct {
                     // code: `do { act; act }` exited 24 instead of 0.
                     //
                     // `main :: IO ()` succeeds by definition, so 0 is the
-                    // answer.  That the tail action is not *performed* here
-                    // is a separate bug, deliberately not addressed by this
-                    // guard.
-                    // tracked in: https://github.com/adinapoli/rusholme/issues/943
+                    // answer.  Tail action values are performed by the
+                    // native-main entry wrapper in `translateDef` (#943);
+                    // this guard remains as a verifier/exit-status backstop
+                    // for a pointer value that reaches a terminator emitted
+                    // mid-body.
                     self.buildRetWithShadowRestore(c.LLVMConstInt(llvm.i32Type(), 0, 0));
                     return;
                 } else if (!is_native_main) {
@@ -5231,4 +5240,58 @@ test "Partial application emits __rhc_apply when P-tags exist" {
 
     // __rhc_apply should be emitted since P-tags exist.
     try std.testing.expect(std.mem.indexOf(u8, ir, "__rhc_apply") != null);
+}
+
+test "native main performs a thunk-valued tail action (#943)" {
+    // Build a GRIN `main` whose body stores an F-tagged thunk, binds it to
+    // a variable, and returns that variable as the tail action value.  The
+    // native-main entry wrapper must perform the pointer-typed value before
+    // returning 0.
+    const alloc = std.testing.allocator;
+
+    const act_name = grin.Name{ .base = "act", .unique = .{ .value = 7 } };
+    const thunk_tag = grin.Tag{
+        .tag_type = .Fun,
+        .name = .{ .base = "putStrLn", .unique = .{ .value = 11 } },
+    };
+
+    var store_expr = grin.Expr{ .Store = .{ .ConstTagNode = .{ .tag = thunk_tag, .fields = &.{} } } };
+    var ret_expr = grin.Expr{ .Return = .{ .Var = act_name } };
+    var bind_expr = grin.Expr{ .Bind = .{
+        .lhs = &store_expr,
+        .pat = .{ .Var = act_name },
+        .rhs = &ret_expr,
+    } };
+
+    const main_def = grin.Def{
+        .name = .{ .base = "main", .unique = .{ .value = 0 } },
+        .params = &.{},
+        .body = &bind_expr,
+    };
+    const program = grin.Program{
+        .defs = &.{main_def},
+        .field_types = .{},
+        .arities = .{},
+    };
+
+    var registry = tag_registry_mod.TagRegistry.init();
+    defer registry.deinit(alloc);
+    var translator = GrinTranslator.init(alloc, &registry);
+    defer translator.deinit();
+
+    const ir_raw = try translator.translateProgram(program);
+    const ir: [:0]u8 = ir_raw.ptr[0..ir_raw.len :0];
+    defer alloc.free(ir);
+
+    // Isolate the `define i32 @main(...)` body: `__rhc_perform` is also
+    // defined elsewhere in the module, so searching the whole IR would not
+    // prove the entry wrapper calls it.
+    const main_start = std.mem.indexOf(u8, ir, "define i32 @main(") orelse
+        return error.TestUnexpectedResult;
+    const main_tail = ir[main_start..];
+    const main_end = std.mem.indexOf(u8, main_tail, "\n}") orelse main_tail.len;
+    const main_ir = main_tail[0..main_end];
+
+    try std.testing.expect(std.mem.indexOf(u8, main_ir, "call ptr @__rhc_perform(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_ir, "ret i32 0") != null);
 }

@@ -318,9 +318,17 @@ test "e2e: e2e_939_io_action_repeat (#939)" {
 
 test "e2e: e2e_939_main_exit_status (#939)" {
     // Pins native `main`'s exit status at 0 when its tail value is
-    // pointer-typed. The expected stdout is deliberately Rusholme's
-    // current, incomplete output — see the comment in the .hs file.
+    // pointer-typed, and checks that the tail action value is performed
+    // (#943).
     try testE2e(std.testing.allocator, "e2e_939_main_exit_status");
+}
+
+test "e2e: e2e_943_tail_action_let (#943)" {
+    try testE2e(std.testing.allocator, "e2e_943_tail_action_let");
+}
+
+test "e2e: e2e_943_tail_action_twice (#943)" {
+    try testE2e(std.testing.allocator, "e2e_943_tail_action_twice");
 }
 
 test "e2e: e2e_023_mutual_recursion (#566)" {
