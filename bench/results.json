@@ -8708,6 +8708,203 @@
           "ghc_stddev_ms": 0.07710743608479938
         }
       }
+    },
+    {
+      "commit": "a22117b64ddae286040bf7b6f430be2d7dde61da",
+      "date": "2026-12-15T17:40:20Z",
+      "host": {
+        "os": "Linux 7.2.9-2-cachyos",
+        "cpu_model": "AMD Ryzen AI 9 HX 370 w/ Radeon 890M",
+        "ghc_version": "9.12.2"
+      },
+      "opt_level": 2,
+      "runs": 7,
+      "programs": {
+        "binary_trees": {
+          "rhc_mean_ms": 3.0743878571428582,
+          "rhc_stddev_ms": 0.3971934362601462,
+          "rhc_immix_mean_ms": 95.59378385714285,
+          "rhc_immix_stddev_ms": 4.798426481728755,
+          "ghc_mean_ms": 1.7526234285714286,
+          "ghc_stddev_ms": 0.08634719396108008
+        },
+        "build_list": {
+          "rhc_mean_ms": 0.8885025714285715,
+          "rhc_stddev_ms": 0.06688817346601002,
+          "rhc_immix_mean_ms": 1.0315558571428574,
+          "rhc_immix_stddev_ms": 0.05647579319622573,
+          "ghc_mean_ms": 1.2107940000000001,
+          "ghc_stddev_ms": 0.14881459419806023
+        },
+        "fannkuch": {
+          "rhc_mean_ms": 1.5055497142857142,
+          "rhc_stddev_ms": 0.2529414675313338,
+          "rhc_immix_mean_ms": 2.0547278571428573,
+          "rhc_immix_stddev_ms": 0.1850139293940041,
+          "ghc_mean_ms": 1.0184931428571429,
+          "ghc_stddev_ms": 0.04419667319843797
+        },
+        "fasta": {
+          "rhc_mean_ms": 0.99058,
+          "rhc_stddev_ms": 0.19930521339894752,
+          "rhc_immix_mean_ms": 1.0048351428571431,
+          "rhc_immix_stddev_ms": 0.0186030601194944,
+          "ghc_mean_ms": 1.2090272857142859,
+          "ghc_stddev_ms": 0.07517585750251271
+        },
+        "fib_rec": {
+          "rhc_mean_ms": 5.322455,
+          "rhc_stddev_ms": 1.147869847759318,
+          "rhc_immix_mean_ms": 7.404191,
+          "rhc_immix_stddev_ms": 0.6621693751614208,
+          "ghc_mean_ms": 5.670968571428572,
+          "ghc_stddev_ms": 0.7855091222018278
+        },
+        "hanoi": {
+          "rhc_mean_ms": 78.35070214285713,
+          "rhc_stddev_ms": 5.893013202572076,
+          "rhc_immix_mean_ms": 142.94728285714282,
+          "rhc_immix_stddev_ms": 8.096509611581844,
+          "ghc_mean_ms": 105.59962028571431,
+          "ghc_stddev_ms": 17.155362491569065
+        },
+        "hof_chain": {
+          "rhc_mean_ms": 14.670623428571432,
+          "rhc_stddev_ms": 3.4605389875500063,
+          "rhc_immix_mean_ms": 8265.242869571428,
+          "rhc_immix_stddev_ms": 345.5369576697609,
+          "ghc_mean_ms": 9.165498000000003,
+          "ghc_stddev_ms": 1.597858723612531
+        },
+        "knucleotide": {
+          "rhc_mean_ms": 14.501310142857147,
+          "rhc_stddev_ms": 1.7125604318819845,
+          "rhc_immix_mean_ms": 22.646776285714285,
+          "rhc_immix_stddev_ms": 3.94591544000695,
+          "ghc_mean_ms": 7.429978714285716,
+          "ghc_stddev_ms": 1.06050822481546
+        },
+        "lazy": {
+          "rhc_mean_ms": 0.8239117142857142,
+          "rhc_stddev_ms": 0.04813945653589608,
+          "rhc_immix_mean_ms": 0.9625804285714287,
+          "rhc_immix_stddev_ms": 0.05886630263531403,
+          "ghc_mean_ms": 1.1874385714285713,
+          "ghc_stddev_ms": 0.059074818190881596
+        },
+        "mandelbrot": {
+          "rhc_mean_ms": 0.7234747142857144,
+          "rhc_stddev_ms": 0.03141793752892492,
+          "rhc_immix_mean_ms": 1.0150972857142857,
+          "rhc_immix_stddev_ms": 0.04987614562665633,
+          "ghc_mean_ms": 1.5218408571428572,
+          "ghc_stddev_ms": 0.06063977306858533
+        },
+        "matmul": {
+          "rhc_mean_ms": 139.30670742857146,
+          "rhc_stddev_ms": 13.03769870053931,
+          "rhc_immix_mean_ms": 165.57082285714287,
+          "rhc_immix_stddev_ms": 6.246734469225809,
+          "ghc_mean_ms": 77.0963442857143,
+          "ghc_stddev_ms": 20.559934367502283
+        },
+        "mergesort": {
+          "rhc_mean_ms": 0.9747841428571429,
+          "rhc_stddev_ms": 0.04010637311961184,
+          "rhc_immix_mean_ms": 1.1411815714285714,
+          "rhc_immix_stddev_ms": 0.08417855027827686,
+          "ghc_mean_ms": 1.205046,
+          "ghc_stddev_ms": 0.03889855384201321
+        },
+        "nbody_simple": {
+          "rhc_mean_ms": 15.246495142857142,
+          "rhc_stddev_ms": 3.312139503780571,
+          "rhc_immix_mean_ms": 75.53328771428572,
+          "rhc_immix_stddev_ms": 12.985714978823047,
+          "ghc_mean_ms": 10.433495571428573,
+          "ghc_stddev_ms": 2.2749401763932067
+        },
+        "nsieve": {
+          "rhc_mean_ms": 4.9582109999999995,
+          "rhc_stddev_ms": 1.1450333764503695,
+          "rhc_immix_mean_ms": 10.457005571428573,
+          "rhc_immix_stddev_ms": 1.8997756380005206,
+          "ghc_mean_ms": 3.6405998571428575,
+          "ghc_stddev_ms": 0.24060067758316106
+        },
+        "pidigits": {
+          "rhc_mean_ms": 0.97919,
+          "rhc_stddev_ms": 0.04584153409663918,
+          "rhc_immix_mean_ms": 1.3223358571428572,
+          "rhc_immix_stddev_ms": 0.05476724065055852,
+          "ghc_mean_ms": 1.2297452857142859,
+          "ghc_stddev_ms": 0.07583641862525393
+        },
+        "queens": {
+          "rhc_mean_ms": 296.8941792857143,
+          "rhc_stddev_ms": 6.901562776142361,
+          "rhc_immix_mean_ms": 460.64978371428566,
+          "rhc_immix_stddev_ms": 10.481075893614166,
+          "ghc_mean_ms": 162.83335642857142,
+          "ghc_stddev_ms": 42.35646673046315
+        },
+        "regex_dna": {
+          "rhc_mean_ms": 67.18143714285713,
+          "rhc_stddev_ms": 2.294397298399693,
+          "rhc_immix_mean_ms": 675.4448702857144,
+          "rhc_immix_stddev_ms": 10.136655060740877,
+          "ghc_mean_ms": 104.75552957142855,
+          "ghc_stddev_ms": 31.39409872848197
+        },
+        "reverse_complement": {
+          "rhc_mean_ms": 0.739577,
+          "rhc_stddev_ms": 0.062392537748248905,
+          "rhc_immix_mean_ms": 0.8708210000000001,
+          "rhc_immix_stddev_ms": 0.06618246786977147,
+          "ghc_mean_ms": 1.0576757142857143,
+          "ghc_stddev_ms": 0.031492770327565055
+        },
+        "rose_tree": {
+          "rhc_mean_ms": 0.675008142857143,
+          "rhc_stddev_ms": 0.05041347882735519,
+          "rhc_immix_mean_ms": 0.6961968571428572,
+          "rhc_immix_stddev_ms": 0.021503166816607695,
+          "ghc_mean_ms": 1.0534917142857145,
+          "ghc_stddev_ms": 0.05994550774582503
+        },
+        "spectral_norm": {
+          "rhc_mean_ms": 0.8031365714285714,
+          "rhc_stddev_ms": 0.05060221767491072,
+          "rhc_immix_mean_ms": 1.2928337142857145,
+          "rhc_immix_stddev_ms": 0.090805766943725,
+          "ghc_mean_ms": 1.0992864285714286,
+          "ghc_stddev_ms": 0.07888424755901764
+        },
+        "sum_to": {
+          "rhc_mean_ms": 0.6535018571428572,
+          "rhc_stddev_ms": 0.06971464271927522,
+          "rhc_immix_mean_ms": 1.7645027142857146,
+          "rhc_immix_stddev_ms": 0.19940653475226122,
+          "ghc_mean_ms": 1.055314,
+          "ghc_stddev_ms": 0.049746701760016186
+        },
+        "tak": {
+          "rhc_mean_ms": 0.7033262857142859,
+          "rhc_stddev_ms": 0.035771143960434,
+          "rhc_immix_mean_ms": 0.7951937142857143,
+          "rhc_immix_stddev_ms": 0.015127088998595474,
+          "ghc_mean_ms": 1.0385968571428572,
+          "ghc_stddev_ms": 0.07832273572730669
+        },
+        "tree_sum": {
+          "rhc_mean_ms": 2.1697738571428573,
+          "rhc_stddev_ms": 0.3290739418202889,
+          "rhc_immix_mean_ms": 3.1053912857142856,
+          "rhc_immix_stddev_ms": 0.36530716509932404,
+          "ghc_mean_ms": 1.927155714285714,
+          "ghc_stddev_ms": 0.079682957976626
+        }
+      }
     }
   ]
 }
