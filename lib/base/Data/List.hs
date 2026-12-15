@@ -2,8 +2,9 @@
 -- | Data.List — pure list combinators.
 --
 -- Mirrors GHC's `base:Data.List`.  Imports from GHC.Base
--- (Bool/Int/Show, the comparison operators) and RHC.Prim is
--- transitive via GHC.Base.  No primops, no foreign decls.
+-- (Bool/Int/Show, the comparison operators) and Data.Char
+-- (`isSpace`); RHC.Prim is transitive via GHC.Base.  No primops,
+-- no foreign decls.
 --
 -- Laziness caveat (#913): applications nested in argument positions are
 -- evaluated eagerly by this runtime, so `concatMap` inherits `concat`'s
@@ -29,6 +30,7 @@ module Data.List
     ) where
 
 import GHC.Base
+import Data.Char (isSpace)
 import Data.Function
 
 infixr 5 ++
@@ -440,25 +442,17 @@ linesSplit (l, (_:cs)) = l : lines cs
 
 -- | Split a string into whitespace-separated words.
 --
--- The separator set is exactly the ASCII whitespace GHC's `words` splits
--- on.  It is a local copy of `Data.Char.isSpace` on purpose: the REPL's
--- fixed boot set does not load Data.Char and its per-module compilation
--- does not resolve imports, so a `Data.List` importing Data.Char fails to
--- load and is silently dropped, taking `(++)` with it (#973).
+-- The separator set is exactly `Data.Char.isSpace` (ASCII-only, matching
+-- GHC's `words` for the ASCII subset Data.Char supports).
 words :: String -> [String]
-words s = wordsAfterSpace (dropWhile isSpaceChar s)
+words s = wordsAfterSpace (dropWhile isSpace s)
 
 wordsAfterSpace :: String -> [String]
 wordsAfterSpace []       = []
-wordsAfterSpace (c : cs) = wordsSplit (break isSpaceChar (c : cs))
+wordsAfterSpace (c : cs) = wordsSplit (break isSpace (c : cs))
 
 wordsSplit :: (String, String) -> [String]
 wordsSplit (w, rest) = w : words rest
-
--- Same ASCII set as `Data.Char.isSpace`; kept local so Data.List does not
--- reorder the boot modules (see #973).
-isSpaceChar :: Char -> Bool
-isSpaceChar c = elem c (' ' : '\t' : '\n' : '\r' : '\f' : '\v' : [])
 
 -- | Join lines, appending a newline after each.
 unlines :: [String] -> String

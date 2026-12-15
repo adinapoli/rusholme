@@ -49,6 +49,8 @@ pub const DiagnosticCode = enum {
     deriving_unsupported_class,
     deriving_shape_mismatch,
     deriving_empty_bounded,
+    internal_error,
+    out_of_memory,
     non_exhaustive_patterns,
     redundant_pattern,
 
@@ -70,6 +72,8 @@ pub const DiagnosticCode = enum {
             .deriving_unsupported_class => "E012",
             .deriving_shape_mismatch => "E013",
             .deriving_empty_bounded => "E014",
+            .internal_error => "E015",
+            .out_of_memory => "E016",
             .non_exhaustive_patterns => "W001",
             .redundant_pattern => "W002",
         };
@@ -229,6 +233,8 @@ test "DiagnosticCode.code returns stable string codes" {
     try std.testing.expectEqualStrings("E003", DiagnosticCode.unbound_variable.code());
     try std.testing.expectEqualStrings("E004", DiagnosticCode.duplicate_definition.code());
     try std.testing.expectEqualStrings("E005", DiagnosticCode.kind_error.code());
+    try std.testing.expectEqualStrings("E015", DiagnosticCode.internal_error.code());
+    try std.testing.expectEqualStrings("E016", DiagnosticCode.out_of_memory.code());
 }
 
 test "DiagnosticCode.format renders code string" {

@@ -1112,3 +1112,42 @@ test "repl: show (Maybe a) — Nothing branch evaluates without crash" {
     };
     try testing.expectEqual(Status.silent, result.status);
 }
+
+test "repl: Data.Char isSpace resolves and Data.List (++) survives (#973)" {
+    // Data.List imports Data.Char.isSpace; the REPL boot stack must load
+    // Data.Char first and must not silently drop Data.List when it fails.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = Session.init(alloc, testing_io) catch |err| {
+        std.debug.panic("Failed to init session: {}", .{err});
+    };
+    defer session.deinit();
+
+    // Disable show-wrapping so pure expressions return their formatted
+    // value instead of becoming `putStrLn` IO actions (status `.silent`).
+    session.pipeline.enable_show_wrapping = false;
+
+    // Show-wrapped explicitly so the Bool result is formatted as a
+    // string ("True") rather than a nullary-constructor discriminant.
+    const is_space_result = evaluate(alloc, &session, "show (isSpace ' ')") catch |err| {
+        std.debug.panic("isSpace evaluate failed: {s}", .{@errorName(err)});
+    };
+    try testing.expectEqual(Status.success, is_space_result.status);
+    try testing.expectEqualStrings("\"True\"", is_space_result.value);
+
+    const concat_result = evaluate(alloc, &session, "show ((\"a\" ++ \"b\") == \"ab\")") catch |err| {
+        std.debug.panic("concat evaluate failed: {s}", .{@errorName(err)});
+    };
+    try testing.expectEqual(Status.success, concat_result.status);
+    try testing.expectEqualStrings("\"True\"", concat_result.value);
+
+    // Data.List.words now goes through Data.Char.isSpace rather than a
+    // local copy; this exercises the restored import edge end-to-end.
+    const words_result = evaluate(alloc, &session, "show ((words \"a  b\") == [\"a\", \"b\"])") catch |err| {
+        std.debug.panic("words evaluate failed: {s}", .{@errorName(err)});
+    };
+    try testing.expectEqual(Status.success, words_result.status);
+    try testing.expectEqualStrings("\"True\"", words_result.value);
+}
