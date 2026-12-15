@@ -1,4 +1,5 @@
--- Characterisation test for native `main`'s process exit status.
+-- Characterisation test for native `main`'s process exit status and for
+-- performing the tail action value of a do block (#943).
 --
 -- `main`'s tail value here is a bare variable bound to an IO action, which
 -- is pointer-typed at the LLVM boundary.  Returning it raw emitted
@@ -7,14 +8,10 @@
 -- 200 before the guard in `translateReturn`.  The harness asserts exit 0,
 -- so the regression cannot come back unnoticed.
 --
--- IMPORTANT: the `.stdout` sidecar is deliberately Rusholme's *current*
--- output, which is INCOMPLETE.  GHC prints "start", "x", "x": the tail
--- action is never performed, and an action value reached by a plain force
--- runs once and then memoises.  Both gaps are tracked, and whoever closes
--- them must update the sidecar — this test failing at that point is the
--- intended tripwire, not a regression.
---   tail action never performed: https://github.com/adinapoli/rusholme/issues/943
---   action consumed by a force:  https://github.com/adinapoli/rusholme/issues/944
+-- The tail action is performed by the native-main entry wrapper (#943), so
+-- both occurrences of `act` run and the output matches GHC.  Action values
+-- consumed by a plain force still memoise, tracked separately in
+-- https://github.com/adinapoli/rusholme/issues/944.
 main :: IO ()
 main = do
   putStrLn "start"
