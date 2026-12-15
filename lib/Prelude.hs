@@ -12,7 +12,7 @@ module Prelude
       Bool(..), Maybe(..), Either(..), Ordering(..)
     , String
     , not, (&&), (||), otherwise
-    , div, mod
+    , div, mod, quot, rem
     , even, odd
     , gcd, lcm
     , (==), (/=), (<), (>), (<=), (>=), compare

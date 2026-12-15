@@ -12,7 +12,8 @@ update this table.
 |--------|------|
 | `Bool(..)` | p001_bool |
 | `not`, `(&&)`, `(\|\|)`, `otherwise` | p001_bool |
-| `(+)`, `(-)`, `(*)`, `negate`, `abs`, `div`, `mod` | p002_arith |
+| `(+)`, `(-)`, `(*)`, `negate`, `abs`, `div`, `mod` | p002_arith, p024_div_mod_signs |
+| `quot`, `rem` | p024_div_mod_signs |
 | `signum`, `even`, `odd` | p002_arith |
 | `(==)`, `(/=)`, `(<)`, `(>)`, `(<=)`, `(>=)`, `compare` | p003_compare |
 | `max`, `min` | p003_compare |
