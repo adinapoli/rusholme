@@ -150,6 +150,7 @@
 | [#292](https://github.com/adinapoli/rusholme/issues/292) | Research: Evaluate CLI argument parsing libraries (zig-clap, yazap, zli) | — | :green_circle: |
 | [#295](https://github.com/adinapoli/rusholme/issues/295) | Research: Evaluate alternative allocators for compilation phases | — | :white_circle: |
 | [#971](https://github.com/adinapoli/rusholme/issues/971) | Update to Zig 0.17 | — | :white_circle: |
+| [#978](https://github.com/adinapoli/rusholme/issues/978) | Add per-suite test steps and a working -Dtest-filter to build.zig | — | :yellow_circle: |
 
 ### Epic [#3](https://github.com/adinapoli/rusholme/issues/3): Structured Error Diagnostics
 
