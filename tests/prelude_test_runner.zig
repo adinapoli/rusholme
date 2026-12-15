@@ -106,3 +106,7 @@ test "prelude: p022_cycle_empty" {
 test "prelude: p023_gcd_zero_zero" {
     try testPrelude(std.testing.allocator, "p023_gcd_zero_zero");
 }
+
+test "prelude: p024_div_mod_signs" {
+    try testPrelude(std.testing.allocator, "p024_div_mod_signs");
+}

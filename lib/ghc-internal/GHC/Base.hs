@@ -20,7 +20,7 @@ module GHC.Base
     -- Boolean
     , not, (&&), (||), otherwise
     -- Arithmetic
-    , div, mod
+    , div, mod, quot, rem
     , even, odd
     , gcd, lcm
     -- Double ↔ Int conversions (numeric tower, #880)
@@ -67,7 +67,7 @@ type String = [Char]
 -- ========================================================================
 
 infixl 6 +, -
-infixl 7 *, /, `div`, `mod`
+infixl 7 *, /, `div`, `mod`, `quot`, `rem`
 infixr 8 **
 infix  4 ==, /=, <, >, <=, >=
 infixr 3 &&
@@ -270,11 +270,29 @@ instance Floating Double where
 -- Integral class and Ord-method defaults)
 -- ========================================================================
 
-div :: Int -> Int -> Int
-div = primQuotInt
+quot :: Int -> Int -> Int
+quot = primQuotInt
 
+rem :: Int -> Int -> Int
+rem = primRemInt
+
+-- | Integer division rounded toward negative infinity (Haskell 2010
+-- §6.4.2).  Derived from the truncating `quot`/`rem` pair: when the
+-- remainder is non-zero and the operand signs differ, the truncating
+-- quotient is one too high.
+div :: Int -> Int -> Int
+div x y =
+    let q = quot x y
+    in let r = rem x y
+       in if r == 0
+          then q
+          else if (x < 0) == (y < 0)
+               then q
+               else q - 1
+
+-- | Remainder associated with `div`, taking the divisor's sign.
 mod :: Int -> Int -> Int
-mod = primRemInt
+mod x y = x - div x y * y
 
 -- | Greatest common divisor.
 --
@@ -304,11 +322,9 @@ gcdWorker a b
 --
 -- The division by `gcd x y` happens before the multiplication, matching
 -- the Report's definition: the result can be representable even when
--- `x * y` overflows (`lcm (4000000000000000000 :: Int) 2`).  `div` is the
--- quotient (truncate-toward-zero) primop, and `gcd x y` divides `x`
--- exactly, so the division is exact.  That truncating `div`/`mod` is a
--- separate H2010 divergence, tracked in #972; full GHC-compatible `Int`
--- overflow semantics are tracked in #813.
+-- `x * y` overflows (`lcm (4000000000000000000 :: Int) 2`).  `gcd x y`
+-- divides `x` exactly, so floor `div` agrees with the exact quotient.
+-- Full GHC-compatible `Int` overflow semantics are tracked in #813.
 lcm :: Int -> Int -> Int
 lcm x y
     | x == 0 || y == 0 = 0
