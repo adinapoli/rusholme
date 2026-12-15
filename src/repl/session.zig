@@ -28,9 +28,14 @@ const RenameEnv = renamer_mod.RenameEnv;
 const diag_mod = @import("../diagnostics/diagnostic.zig");
 const DiagnosticCollector = diag_mod.DiagnosticCollector;
 const Diagnostic = diag_mod.Diagnostic;
+const DiagnosticCode = diag_mod.DiagnosticCode;
+const TerminalRenderer = @import("../diagnostics/terminal.zig").TerminalRenderer;
+const JsonRenderer = @import("../diagnostics/json.zig").JsonRenderer;
 
 const span_mod = @import("../diagnostics/span.zig");
 const FileId = span_mod.FileId;
+const SourceSpan = span_mod.SourceSpan;
+const SourcePos = span_mod.SourcePos;
 
 const unique_mod = @import("../naming/unique.zig");
 const UniqueSupply = unique_mod.UniqueSupply;
@@ -82,6 +87,44 @@ const ghc_base_source = @embedFile("ghc_base_source");
 const data_list_source = @embedFile("data_list_source");
 const data_maybe_source = @embedFile("data_maybe_source");
 const data_either_source = @embedFile("data_either_source");
+const data_char_source = @embedFile("data_char_source");
+
+/// A boot module compiled at session start, paired with its declared
+/// module name so boot failures can identify the failing layer.
+const BootModule = struct {
+    module_name: []const u8,
+    source: []const u8,
+};
+
+/// Returns the FileId assigned to the boot module at `index`; the
+/// Prelude follows the last module at index `modules.len`.
+///
+/// Boot file IDs start at 1 so that FileId 0 — the `SourcePos.invalid()`
+/// sentinel — never aliases a real boot module in `path_lookup` tables.
+fn bootFileId(index: usize) FileId {
+    return @intCast(index + 1);
+}
+
+/// The ordered REPL boot stack.
+///
+/// Dependency order matters: the REPL does not resolve imports, so a
+/// module's imports must already be loaded.  `Data.Char` precedes
+/// `Data.List` because Data.List imports `Data.Char.isSpace` (#973).
+const boot_modules = [_]BootModule{
+    .{ .module_name = "RHC.Prim", .source = rhc_prim_source },
+    .{ .module_name = "Data.Function", .source = data_function_source },
+    .{ .module_name = "GHC.Base", .source = ghc_base_source },
+    .{ .module_name = "Data.Char", .source = data_char_source },
+    .{ .module_name = "Data.List", .source = data_list_source },
+    .{ .module_name = "Data.Maybe", .source = data_maybe_source },
+    .{ .module_name = "Data.Either", .source = data_either_source },
+};
+
+/// The Prelude is loaded after the base boot modules.
+const prelude_module = BootModule{
+    .module_name = "Prelude",
+    .source = prelude_source,
+};
 
 // ── Result types ──────────────────────────────────────────────────────
 
@@ -99,6 +142,12 @@ pub const EvalResult = struct {
     /// Human-readable string representation of the result.
     /// Only populated for expression inputs. Empty for declarations.
     value: []const u8,
+};
+
+/// A boot-module compilation failure, paired with the module that failed.
+pub const BootFailure = struct {
+    module_name: []const u8,
+    diagnostic: Diagnostic,
 };
 
 /// Errors that can occur during session processing.
@@ -138,6 +187,11 @@ pub const Session = struct {
     // Cached diagnostics from the most recent compilation attempt.
     // Persists across failed compilations so callers can inspect errors.
     last_diagnostics: std.ArrayListUnmanaged(Diagnostic),
+
+    // Diagnostics from boot modules that failed to compile.  Boot
+    // loading aborts on the first failure, so entries describe whichever
+    // module broke during session initialisation.
+    boot_diagnostics: std.ArrayListUnmanaged(BootFailure),
 
     // Source text from the most recent compilation attempt. Contains the
     // full module wrapper (e.g. "module ReplInput where\n...") whose spans
@@ -201,6 +255,25 @@ pub const Session = struct {
 
     /// Create a new REPL session with initialised compiler state.
     pub fn init(allocator: Allocator, io: std.Io) SessionError!Session {
+        var stderr_buf: [4096]u8 = undefined;
+        var stderr_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+        const result = Session.initWithBootStack(allocator, io, &boot_modules, prelude_module, &stderr_writer.interface);
+        stderr_writer.interface.flush() catch {};
+        return result;
+    }
+
+    /// Create a session from an explicit boot stack.
+    ///
+    /// Production code uses `init`, which passes the embedded `boot_modules`
+    /// and `prelude_module`. Keeping the stack injectable lets tests exercise
+    /// the fatal boot-failure path without corrupting the real boot sources.
+    fn initWithBootStack(
+        allocator: Allocator,
+        io: std.Io,
+        modules: []const BootModule,
+        prelude: BootModule,
+        failure_writer: anytype,
+    ) SessionError!Session {
         var u_supply = UniqueSupply{};
 
         // The DiagnosticCollector used during init is temporary —
@@ -211,12 +284,16 @@ pub const Session = struct {
         var rename_env = RenameEnv.init(allocator, &u_supply, &init_diags, false) catch {
             return SessionError.InitFailed;
         };
-        errdefer rename_env.deinit();
+        // Ownership moves into `self` once the struct is constructed; from
+        // then on `self.deinit()` owns the cleanup (including the fatal
+        // boot-load path below).
+        var took_ownership = false;
+        errdefer if (!took_ownership) rename_env.deinit();
 
         var ty_env = env_mod.TyEnv.init(allocator) catch {
             return SessionError.OutOfMemory;
         };
-        errdefer ty_env.deinit();
+        errdefer if (!took_ownership) ty_env.deinit();
 
         env_mod.initBuiltins(&ty_env, &u_supply, false) catch {
             return SessionError.OutOfMemory;
@@ -233,6 +310,7 @@ pub const Session = struct {
             .pipeline = Pipeline.init(allocator, io),
             .engine = if (is_wasi) GrinEngine.init(allocator, io) else JitEngine.init(allocator) catch return SessionError.InitFailed,
             .last_diagnostics = .empty,
+            .boot_diagnostics = .empty,
             .accumulated_defs = .empty,
             .accumulated_arities = .{},
             .accumulated_con_map = .{},
@@ -241,10 +319,30 @@ pub const Session = struct {
             .accumulated_type_con_names = .empty,
             .accumulated_spec_env = .{},
         };
+        took_ownership = true;
 
-        // Load the Prelude so its functions are available immediately.
-        // Non-fatal: on failure the session continues with built-in names only.
-        self.loadPrelude();
+        // Load the boot stack and Prelude so their bindings are available
+        // immediately.  A boot failure is fatal: render the recorded
+        // diagnostics through the structured diagnostic renderer (terminal
+        // on native, JSON on WASM) and tear the partially initialised
+        // session down. See docs/decisions/0006-repl-architecture.md.
+        self.loadBootStack(modules, prelude) catch |err| {
+            Session.writeBootFailureReport(
+                self.allocator,
+                failure_writer,
+                modules,
+                prelude,
+                self.boot_diagnostics.items,
+                err,
+            ) catch {
+                // Reporting itself can fail (e.g. allocation or write
+                // failure). Never lose the boot failure silently: emit a
+                // plain, allocation-free line directly to the writer.
+                failure_writer.print("REPL boot failed ({s})\n", .{@errorName(err)}) catch {};
+            };
+            self.deinit();
+            return SessionError.InitFailed;
+        };
 
         return self;
     }
@@ -252,56 +350,163 @@ pub const Session = struct {
     /// Release all session resources.
     pub fn deinit(self: *Session) void {
         // GrinEngine has no deinit; only JitEngine does.
+        if (!is_wasi) self.engine.deinit();
         self.accumulated_spec_env.deinit(self.allocator);
         self.accumulated_type_con_names.deinit(self.allocator);
         self.accumulated_dict_names.deinit(self.allocator);
         self.accumulated_class_env.deinit();
         self.accumulated_con_map.deinit(self.allocator);
         self.accumulated_arities.deinit(self.allocator);
+        for (self.boot_diagnostics.items) |failure| {
+            self.freeDiagnostic(failure.diagnostic);
+        }
+        self.boot_diagnostics.deinit(self.allocator);
+        for (self.last_diagnostics.items) |diag| {
+            self.freeDiagnostic(diag);
+        }
         self.last_diagnostics.deinit(self.allocator);
         self.accumulated_defs.deinit(self.allocator);
         self.rename_env.deinit();
         self.ty_env.deinit();
     }
 
+    /// Duplicate a diagnostic into session-owned memory.
+    ///
+    /// Note messages are borrowed from the compiler's allocation (same
+    /// ownership model as `last_diagnostics`); the primary message and the
+    /// notes array are duplicated so `freeDiagnostic` can release them.
+    fn dupeDiagnostic(self: *Session, diag: Diagnostic) !Diagnostic {
+        const message = try self.allocator.dupe(u8, diag.message);
+        errdefer self.allocator.free(message);
+        const notes = if (diag.notes.len > 0)
+            try self.allocator.dupe(Note, diag.notes)
+        else
+            &.{};
+        return .{
+            .severity = diag.severity,
+            .code = diag.code,
+            .span = diag.span,
+            .message = message,
+            .notes = notes,
+            .payload = diag.payload,
+        };
+    }
+
+    /// Release a diagnostic created by `dupeDiagnostic`.
+    fn freeDiagnostic(self: *Session, diag: Diagnostic) void {
+        self.allocator.free(diag.message);
+        if (diag.notes.len > 0) {
+            self.allocator.free(diag.notes);
+        }
+    }
+
+    /// Map a `CompileError` that produced no error diagnostic to a
+    /// diagnostic code that does not mislabel it as a source parse error.
+    fn diagnosticCodeForCompileError(err: CompileError) DiagnosticCode {
+        return switch (err) {
+            error.CompilationFailed => .internal_error,
+            error.OutOfMemory => .out_of_memory,
+            error.ParserInitFailed => .internal_error,
+        };
+    }
+
+    /// Record a boot-module failure, copying the compiler's diagnostics
+    /// into `boot_diagnostics` so they outlive the temporary collector.
+    ///
+    /// Warn-only collectors still represent a failed compile (e.g.
+    /// `compileModule` emitted warnings before returning `OutOfMemory`, or
+    /// accumulation failed after a successful compile). In that case the
+    /// warnings are preserved and an error-severity diagnostic is
+    /// synthesised so the actual failure reason is never discarded.
+    fn recordBootFailure(
+        self: *Session,
+        module: BootModule,
+        file_id: FileId,
+        diags: *const DiagnosticCollector,
+        err: CompileError,
+    ) CompileError!void {
+        var has_error = false;
+        for (diags.diagnostics.items) |diag| {
+            const copy = try self.dupeDiagnostic(diag);
+            errdefer self.freeDiagnostic(copy);
+            try self.boot_diagnostics.append(self.allocator, .{
+                .module_name = module.module_name,
+                .diagnostic = copy,
+            });
+            if (copy.severity == .@"error") has_error = true;
+        }
+        if (has_error) return;
+
+        // A compile failure can happen before a diagnostic is emitted
+        // (e.g. ParserInitFailed), or after warnings only (e.g. OutOfMemory
+        // during accumulation). Synthesise an error entry from the error
+        // name so the failure is never silently lost.
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "boot module `{s}` failed to compile ({s})",
+            .{ module.module_name, @errorName(err) },
+        );
+        errdefer self.allocator.free(message);
+        const span = SourceSpan.init(
+            SourcePos.init(file_id, 1, 1),
+            SourcePos.init(file_id, 1, 1),
+        );
+        try self.boot_diagnostics.append(self.allocator, .{
+            .module_name = module.module_name,
+            .diagnostic = .{
+                .severity = .@"error",
+                .code = Session.diagnosticCodeForCompileError(err),
+                .span = span,
+                .message = message,
+            },
+        });
+    }
+
     // ── Prelude loading ─────────────────────────────────────────────
 
-    /// Load the embedded Prelude into the session state.
+    /// Load the embedded boot stack into the session state.
     ///
-    /// Compiles the Prelude source through the pipeline and accumulates
-    /// its bindings (GRIN defs, arities, con_map, class_env, dict_names)
-    /// so that Prelude functions are available in subsequent REPL inputs.
+    /// Compiles the base boot modules in dependency order and then the
+    /// Prelude, accumulating their bindings (GRIN defs, arities,
+    /// con_map, class_env, dict_names) so that they are available in
+    /// subsequent REPL inputs.
     ///
-    /// Non-fatal: on failure, the session continues with built-in names
-    /// only.  This keeps the REPL usable even if the Prelude has issues.
-    fn loadPrelude(self: *Session) void {
-        // Push scope frames for boot-module bindings (permanent — never popped).
-        self.rename_env.scope.push() catch return;
-        self.ty_env.push() catch {
-            self.rename_env.scope.pop();
-            return;
-        };
+    /// Propagates the first boot-module failure; the failed module's
+    /// diagnostics are left in `boot_diagnostics` for `init` to render.
+    fn loadBootStack(
+        self: *Session,
+        modules: []const BootModule,
+        prelude: BootModule,
+    ) CompileError!void {
+        for (modules, 0..) |module, index| {
+            try self.loadBootModule(module, bootFileId(index));
+        }
 
-        // Compile RHC.Prim → Data.Function ahead of Prelude.  Each
-        // boot module's exports are accumulated into the session
-        // state so the next compile sees them.  Non-fatal: a
-        // missing/broken boot module degrades the REPL to wired-in
-        // names + whatever managed to load, matching pre-split
-        // behaviour.
-        self.loadBootModule(rhc_prim_source, 0);
-        self.loadBootModule(data_function_source, 1);
-        self.loadBootModule(ghc_base_source, 2);
-        self.loadBootModule(data_list_source, 3);
-        self.loadBootModule(data_maybe_source, 4);
-        self.loadBootModule(data_either_source, 5);
+        const file_id = bootFileId(modules.len);
 
         var diags = DiagnosticCollector.init();
         defer diags.deinit(self.allocator);
+        // Armed before the scope pushes so even an OOM while pushing a
+        // frame records the failing layer with its real file id.
+        errdefer |err| self.recordBootFailure(prelude, file_id, &diags, err) catch {};
 
-        const file_id: FileId = 6; // Prelude is the seventh boot module.
+        // The Prelude's frame stays pushed on success so its bindings
+        // are visible to REPL inputs; rolled back on failure.
+        var committed = false;
+        var rename_pushed = false;
+        var ty_pushed = false;
+        defer if (!committed) {
+            if (ty_pushed) self.ty_env.pop();
+            if (rename_pushed) self.rename_env.scope.pop();
+        };
 
-        const result = self.pipeline.compileModule(
-            prelude_source,
+        self.rename_env.scope.push() catch return error.OutOfMemory;
+        rename_pushed = true;
+        self.ty_env.push() catch return error.OutOfMemory;
+        ty_pushed = true;
+
+        var result = try self.pipeline.compileModule(
+            prelude.source,
             file_id,
             &self.u_supply,
             &self.rename_env,
@@ -314,31 +519,34 @@ pub const Session = struct {
             &self.accumulated_dict_names,
             &self.accumulated_type_con_names,
             &self.accumulated_spec_env,
-        ) catch {
-            // Prelude failed to compile — roll back and continue without it.
-            self.ty_env.pop();
-            self.rename_env.scope.pop();
-            return;
+        );
+
+        // The result's class_env and dict_names are owned by this frame
+        // until they are transferred into the session below.
+        var type_maps_transferred = false;
+        defer if (!type_maps_transferred) {
+            result.class_env.deinit();
+            result.dict_names.deinit(self.allocator);
         };
 
         // Accumulate GRIN definitions and arities.
         for (result.grin_prog.defs) |def| {
-            self.accumulated_defs.append(self.allocator, def) catch return;
-            self.accumulated_arities.put(
+            try self.accumulated_defs.append(self.allocator, def);
+            try self.accumulated_arities.put(
                 self.allocator,
                 def.name.unique.value,
                 @intCast(def.params.len),
-            ) catch return;
+            );
         }
 
         // Accumulate constructor field counts from data declarations.
         for (result.core_data_decls) |decl| {
             for (decl.constructors) |con| {
-                self.accumulated_con_map.put(
+                try self.accumulated_con_map.put(
                     self.allocator,
                     con.name.unique.value,
                     translate_mod.countConFields(con.ty),
-                ) catch return;
+                );
             }
         }
 
@@ -346,7 +554,7 @@ pub const Session = struct {
         // This allows instance heads to reference types from the Prelude
         // (#588).
         for (result.core_data_decls) |decl| {
-            self.accumulated_type_con_names.put(self.allocator, decl.name.base, decl.name) catch return;
+            try self.accumulated_type_con_names.put(self.allocator, decl.name.base, decl.name);
         }
 
         // Take ownership of class_env and dict_names.
@@ -355,6 +563,9 @@ pub const Session = struct {
 
         self.accumulated_dict_names.deinit(self.allocator);
         self.accumulated_dict_names = result.dict_names;
+        type_maps_transferred = true;
+
+        committed = true;
 
         // On native JIT, add Prelude declarations to the JIT engine so
         // symbols are available for linking.
@@ -363,22 +574,68 @@ pub const Session = struct {
                 // Non-fatal: continue with Prelude symbols in renamer/typechecker
                 // but unavailable in JIT (expressions using them will fail at link time).
                 std.debug.print("Warning: addDeclarations failed for Prelude: {}\n", .{err});
-                return;
             };
         }
     }
 
-    /// Compile one boot module (currently just `RHC.Prim`) and fold
-    /// its outputs into the same accumulators that `loadPrelude` uses
-    /// for the Prelude.  Soft-failures are absorbed so the REPL stays
-    /// usable when a boot module is broken — same policy as
-    /// `loadPrelude`.
-    fn loadBootModule(self: *Session, source: []const u8, file_id: FileId) void {
+    /// Merge a boot module's class/dict state and release the per-module
+    /// allocations returned by `compileModule`.
+    ///
+    /// `src_class_env` and `src_dict_names` are consumed: their backing
+    /// allocations are released whether the merge succeeds or fails.
+    fn mergeBootModuleTypeMaps(
+        allocator: Allocator,
+        dest_class_env: *ClassEnv,
+        dest_dict_names: *DictNameMap,
+        src_class_env: *ClassEnv,
+        src_dict_names: *DictNameMap,
+    ) !void {
+        defer src_class_env.deinit();
+        defer src_dict_names.deinit(allocator);
+
+        try dest_class_env.mergeFrom(src_class_env);
+        var dn_it = src_dict_names.iterator();
+        while (dn_it.next()) |entry| {
+            try dest_dict_names.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
+        }
+    }
+
+    /// Compile one boot module and fold its outputs into the same
+    /// accumulators that `loadBootStack` uses for the Prelude.
+    ///
+    /// Each module gets its own scope frame. On success the frame stays
+    /// pushed so later modules and REPL inputs can see its bindings. On
+    /// compile failure the frame is popped, discarding bindings registered
+    /// by the failed module, and the failure is recorded in
+    /// `boot_diagnostics`.
+    ///
+    /// Accumulator updates (defs, arities, maps, class/dict state) happen
+    /// only after a successful compile and are not rolled back if a later
+    /// allocation fails. Boot loading treats any failure as fatal — `init`
+    /// tears the session down — so partial accumulator state is never
+    /// observable through the public API.
+    fn loadBootModule(self: *Session, module: BootModule, file_id: FileId) CompileError!void {
         var diags = DiagnosticCollector.init();
         defer diags.deinit(self.allocator);
+        // Armed before the scope pushes so even an OOM while pushing a
+        // frame records the failing layer with its real file id.
+        errdefer |err| self.recordBootFailure(module, file_id, &diags, err) catch {};
 
-        const result = self.pipeline.compileModule(
-            source,
+        var committed = false;
+        var rename_pushed = false;
+        var ty_pushed = false;
+        defer if (!committed) {
+            if (ty_pushed) self.ty_env.pop();
+            if (rename_pushed) self.rename_env.scope.pop();
+        };
+
+        self.rename_env.scope.push() catch return error.OutOfMemory;
+        rename_pushed = true;
+        self.ty_env.push() catch return error.OutOfMemory;
+        ty_pushed = true;
+
+        var result = try self.pipeline.compileModule(
+            module.source,
             file_id,
             &self.u_supply,
             &self.rename_env,
@@ -391,42 +648,134 @@ pub const Session = struct {
             &self.accumulated_dict_names,
             &self.accumulated_type_con_names,
             &self.accumulated_spec_env,
-        ) catch return;
+        );
+
+        var type_maps_owned = true;
+        defer if (type_maps_owned) {
+            result.class_env.deinit();
+            result.dict_names.deinit(self.allocator);
+        };
 
         for (result.grin_prog.defs) |def| {
-            self.accumulated_defs.append(self.allocator, def) catch return;
-            self.accumulated_arities.put(
+            try self.accumulated_defs.append(self.allocator, def);
+            try self.accumulated_arities.put(
                 self.allocator,
                 def.name.unique.value,
                 @intCast(def.params.len),
-            ) catch return;
+            );
         }
 
         for (result.core_data_decls) |decl| {
             for (decl.constructors) |con| {
-                self.accumulated_con_map.put(
+                try self.accumulated_con_map.put(
                     self.allocator,
                     con.name.unique.value,
                     translate_mod.countConFields(con.ty),
-                ) catch return;
+                );
             }
-            self.accumulated_type_con_names.put(self.allocator, decl.name.base, decl.name) catch return;
+            try self.accumulated_type_con_names.put(self.allocator, decl.name.base, decl.name);
         }
 
-        // Merge class_env/dict_names: the boot module may declare neither,
-        // but if it does they must accumulate (the Prelude pass below
-        // will see them through the seed parameters).
-        self.accumulated_class_env.mergeFrom(&result.class_env) catch return;
-        var dn_it = result.dict_names.iterator();
-        while (dn_it.next()) |entry| {
-            self.accumulated_dict_names.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*) catch return;
-        }
+        // Merge class_env/dict_names and release the per-module copies.
+        // The helper takes ownership of the result's maps even on failure.
+        type_maps_owned = false;
+        try Session.mergeBootModuleTypeMaps(
+            self.allocator,
+            &self.accumulated_class_env,
+            &self.accumulated_dict_names,
+            &result.class_env,
+            &result.dict_names,
+        );
+
+        committed = true;
 
         if (!is_wasi) {
             self.engine.addDeclarations(&result.grin_prog) catch |err| {
                 std.debug.print("Warning: addDeclarations failed for boot module: {}\n", .{err});
-                return;
             };
+        }
+    }
+
+    /// Render boot failures through the structured diagnostic renderer.
+    ///
+    /// Native targets use `TerminalRenderer` (with embedded boot sources so
+    /// snippets and notes render); WASM serialises JSON via `JsonRenderer`,
+    /// matching docs/decisions/0006-repl-architecture.md. If the collector
+    /// yielded no error-severity diagnostic (e.g. recording itself ran out
+    /// of memory), synthesise one from the propagated error so the failure
+    /// information is never lost.
+    fn writeBootFailureReport(
+        allocator: Allocator,
+        writer: anytype,
+        modules: []const BootModule,
+        prelude: BootModule,
+        failures: []const BootFailure,
+        fallback_err: CompileError,
+    ) !void {
+        var path_lookup = std.AutoHashMap(FileId, []const u8).init(allocator);
+        defer path_lookup.deinit();
+        var file_contents = std.AutoHashMap(FileId, []const u8).init(allocator);
+        defer file_contents.deinit();
+
+        for (modules, 0..) |module, index| {
+            const fid = bootFileId(index);
+            try path_lookup.put(fid, module.module_name);
+            try file_contents.put(fid, module.source);
+        }
+        const prelude_fid = bootFileId(modules.len);
+        try path_lookup.put(prelude_fid, prelude.module_name);
+        try file_contents.put(prelude_fid, prelude.source);
+
+        var diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty;
+        defer diagnostics.deinit(allocator);
+
+        var has_error = false;
+        for (failures) |failure| {
+            if (failure.diagnostic.severity == .@"error") has_error = true;
+            try diagnostics.append(allocator, failure.diagnostic);
+        }
+
+        var synthesized_message: ?[]const u8 = null;
+        defer if (synthesized_message) |message| allocator.free(message);
+        if (!has_error) {
+            const message = try std.fmt.allocPrint(
+                allocator,
+                "REPL boot failed ({s})",
+                .{@errorName(fallback_err)},
+            );
+            synthesized_message = message;
+            // The failing layer is unknown (e.g. recording the failure
+            // itself ran out of memory). Boot file IDs start at 1, so an
+            // invalid span (file ID 0) cannot alias the first boot module.
+            const span = SourceSpan.init(SourcePos.invalid(), SourcePos.invalid());
+            try diagnostics.append(allocator, .{
+                .severity = .@"error",
+                .code = Session.diagnosticCodeForCompileError(fallback_err),
+                .span = span,
+                .message = message,
+            });
+        }
+
+        if (is_wasi) {
+            const renderer = JsonRenderer.init(allocator, &path_lookup);
+            const json = try renderer.renderAll(diagnostics.items);
+            defer allocator.free(json);
+            try writer.writeAll(json);
+            try writer.writeByte('\n');
+        } else {
+            const renderer = TerminalRenderer.init(&path_lookup, &file_contents);
+            for (diagnostics.items) |diag| {
+                var out: std.Io.Writer.Allocating = .init(allocator);
+                defer out.deinit();
+                renderer.render(&out.writer, diag) catch {
+                    try writer.writeAll(diag.message);
+                    try writer.writeByte('\n');
+                    continue;
+                };
+                const rendered = try out.toOwnedSlice();
+                defer allocator.free(rendered);
+                try writer.writeAll(rendered);
+            }
         }
     }
 
@@ -450,10 +799,7 @@ pub const Session = struct {
 
         // Clear previous diagnostics - free their message allocations first
         for (self.last_diagnostics.items) |diag| {
-            self.allocator.free(diag.message);
-            if (diag.notes.len > 0) {
-                self.allocator.free(diag.notes);
-            }
+            self.freeDiagnostic(diag);
         }
         self.last_diagnostics.clearRetainingCapacity();
 
@@ -462,6 +808,14 @@ pub const Session = struct {
         self.ty_env.push() catch {
             self.rename_env.scope.pop();
             return CompileError.OutOfMemory;
+        };
+
+        // Any error return from here on must discard the transactional
+        // frames; only the success path commits them.
+        var committed = false;
+        defer if (!committed) {
+            self.ty_env.pop();
+            self.rename_env.scope.pop();
         };
 
         var diags = DiagnosticCollector.init();
@@ -489,21 +843,11 @@ pub const Session = struct {
             // Save diagnostics before returning error so callers can inspect them
             // Note: we need to dupe the message allocation since diags will be deinitialized
             for (diags.diagnostics.items) |diag| {
-                try self.last_diagnostics.append(self.allocator, .{
-                    .severity = diag.severity,
-                    .code = diag.code,
-                    .span = diag.span,
-                    .message = try self.allocator.dupe(u8, diag.message),
-                    .notes = if (diag.notes.len > 0)
-                        try self.allocator.dupe(Note, diag.notes)
-                    else
-                        &.{},
-                });
+                const copy = try self.dupeDiagnostic(diag);
+                errdefer self.freeDiagnostic(copy);
+                try self.last_diagnostics.append(self.allocator, copy);
             }
 
-            // Rollback: pop the scope frames to discard partial bindings.
-            self.ty_env.pop();
-            self.rename_env.scope.pop();
             return err;
         };
 
@@ -512,18 +856,13 @@ pub const Session = struct {
         self.last_input = input;
         self.last_input_kind = self.pipeline.last_input_kind;
 
-        // Success: save diagnostics and leave scope frames in place
+        // Success: save diagnostics; frames are committed at the end.
         for (diags.diagnostics.items) |diag| {
-            self.last_diagnostics.append(self.allocator, .{
-                .severity = diag.severity,
-                .code = diag.code,
-                .span = diag.span,
-                .message = self.allocator.dupe(u8, diag.message) catch return CompileError.OutOfMemory,
-                .notes = if (diag.notes.len > 0)
-                    self.allocator.dupe(Note, diag.notes) catch return CompileError.OutOfMemory
-                else
-                    &.{},
-            }) catch return CompileError.OutOfMemory;
+            const copy = self.dupeDiagnostic(diag) catch return CompileError.OutOfMemory;
+            self.last_diagnostics.append(self.allocator, copy) catch {
+                self.freeDiagnostic(copy);
+                return CompileError.OutOfMemory;
+            };
         }
 
         // Accumulate definitions from successful declarations
@@ -576,6 +915,7 @@ pub const Session = struct {
             result.dict_names = .empty;
         }
 
+        committed = true;
         return .{
             .compile = result,
             .diagnostics = diags.getAll(self.allocator) catch &.{},
@@ -818,11 +1158,11 @@ test "session: processInput returns diagnostics on error" {
 
 // ── Prelude loading tests ─────────────────────────────────────────────
 //
-// loadPrelude is called automatically by init() for all targets.
+// loadBootStack is called automatically by init() for all targets.
 // These tests verify that Prelude names resolve correctly in
 // subsequent REPL inputs.
 
-test "session: loadPrelude populates accumulated state" {
+test "session: loadBootStack populates accumulated state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -846,7 +1186,7 @@ test "session: loadPrelude populates accumulated state" {
     try testing.expect(found_enumFromTo);
 }
 
-test "session: Prelude names resolve after loadPrelude" {
+test "session: Prelude names resolve after loadBootStack" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -859,7 +1199,7 @@ test "session: Prelude names resolve after loadPrelude" {
     try testing.expect(result.compile.kind == .expression or result.compile.kind == .expression_io);
 }
 
-test "session: Prelude operators resolve after loadPrelude" {
+test "session: Prelude operators resolve after loadBootStack" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -872,7 +1212,7 @@ test "session: Prelude operators resolve after loadPrelude" {
     try testing.expect(result.compile.kind == .expression or result.compile.kind == .expression_io);
 }
 
-test "session: Prelude data constructors resolve after loadPrelude" {
+test "session: Prelude data constructors resolve after loadBootStack" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -883,4 +1223,339 @@ test "session: Prelude data constructors resolve after loadPrelude" {
     // `Just` is defined in the Prelude — should compile as expression.
     const result = try session.processInput("Just 42");
     try testing.expect(result.compile.kind == .expression or result.compile.kind == .expression_io);
+}
+
+test "session: boot stack loads Data.Char and isSpace resolves (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = try Session.init(alloc, testing.io);
+    defer session.deinit();
+
+    const result = try session.processInput("isSpace ' '");
+    try testing.expect(result.compile.kind == .expression or result.compile.kind == .expression_io);
+}
+
+test "session: boot module with Data.Char import edge compiles (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = try Session.init(alloc, testing.io);
+    defer session.deinit();
+
+    // Mirrors the Data.List -> Data.Char.isSpace edge in a synthetic
+    // module so a boot-order regression is caught before Data.List
+    // itself depends on it.
+    const source =
+        \\module TestBootEdge where
+        \\import Data.Char (isSpace)
+        \\testBootEdge c = isSpace c
+    ;
+    try session.loadBootModule(.{
+        .module_name = "TestBootEdge",
+        .source = source,
+    }, 100);
+    try testing.expectEqual(@as(usize, 0), session.boot_diagnostics.items.len);
+
+    const result = try session.processInput("testBootEdge ' '");
+    try testing.expect(result.compile.kind == .expression or result.compile.kind == .expression_io);
+}
+
+test "session: failed boot module records diagnostics and rolls back (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = try Session.init(alloc, testing.io);
+    defer session.deinit();
+
+    const source =
+        \\module BrokenBoot where
+        \\broken x = x + unboundBootName
+    ;
+    try testing.expectError(CompileError.CompilationFailed, session.loadBootModule(.{
+        .module_name = "BrokenBoot",
+        .source = source,
+    }, 100));
+
+    try testing.expect(session.boot_diagnostics.items.len > 0);
+    try testing.expectEqualStrings("BrokenBoot", session.boot_diagnostics.items[0].module_name);
+    // The failed module must not leak its bindings into the session.
+    try testing.expect(session.rename_env.scope.lookup("broken") == null);
+    try testing.expectError(CompileError.CompilationFailed, session.processInput("broken 1"));
+}
+
+test "session: recordBootFailure preserves structured fields and synthesises error (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = try Session.init(alloc, testing.io);
+    defer session.deinit();
+
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    const notes = [_]Note{.{ .message = "did you mean `missing`?" }};
+    const payload = diag_mod.DiagnosticPayload{ .type_error = .{
+        .no_such_class = .{ .name = .{ .base = "Ghost", .unique = .{ .value = 7 } } },
+    } };
+    try diags.emit(alloc, .{
+        .severity = .warning,
+        .code = .redundant_pattern,
+        .span = SourceSpan.init(SourcePos.init(100, 2, 1), SourcePos.init(100, 2, 4)),
+        .message = "unused binding",
+        .notes = &notes,
+        .payload = payload,
+    });
+
+    const module = BootModule{
+        .module_name = "WarnThenOom",
+        .source = "module WarnThenOom where\n",
+    };
+
+    // A warn-only collector plus an internal error must preserve the
+    // warning (including notes and payload) and add an error entry that
+    // carries the actual failure reason.
+    try session.recordBootFailure(module, 100, &diags, CompileError.OutOfMemory);
+    try testing.expectEqual(@as(usize, 2), session.boot_diagnostics.items.len);
+
+    const warning = session.boot_diagnostics.items[0].diagnostic;
+    try testing.expectEqual(.warning, warning.severity);
+    try testing.expectEqualStrings("did you mean `missing`?", warning.notes[0].message);
+    try testing.expect(warning.payload != null);
+
+    const synthesized = session.boot_diagnostics.items[1];
+    try testing.expectEqualStrings("WarnThenOom", synthesized.module_name);
+    try testing.expectEqual(.@"error", synthesized.diagnostic.severity);
+    try testing.expectEqual(DiagnosticCode.out_of_memory, synthesized.diagnostic.code);
+    try testing.expect(std.mem.indexOf(u8, synthesized.diagnostic.message, "OutOfMemory") != null);
+    try testing.expectEqual(@as(FileId, 100), synthesized.diagnostic.span.start.file_id);
+
+    // A diagnostic-free collector must still produce an error entry with
+    // the mapped code for the concrete compile error.
+    var empty = DiagnosticCollector.init();
+    defer empty.deinit(alloc);
+    try session.recordBootFailure(module, 101, &empty, CompileError.ParserInitFailed);
+    try testing.expectEqual(@as(usize, 3), session.boot_diagnostics.items.len);
+    const parser_failure = session.boot_diagnostics.items[2].diagnostic;
+    try testing.expectEqual(.@"error", parser_failure.severity);
+    try testing.expectEqual(DiagnosticCode.internal_error, parser_failure.code);
+    try testing.expect(std.mem.indexOf(u8, parser_failure.message, "ParserInitFailed") != null);
+
+    try testing.expectEqual(DiagnosticCode.internal_error, Session.diagnosticCodeForCompileError(error.CompilationFailed));
+    try testing.expectEqual(DiagnosticCode.out_of_memory, Session.diagnosticCodeForCompileError(error.OutOfMemory));
+}
+
+test "session: writeBootFailureReport renders notes through TerminalRenderer (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const modules = [_]BootModule{.{
+        .module_name = "BootWithNote",
+        .source = "module BootWithNote where\nx = 1\n",
+    }};
+    const prelude = BootModule{
+        .module_name = "Prelude",
+        .source = "module Prelude where\n",
+    };
+    const notes = [_]Note{.{ .message = "this note must survive" }};
+    const failures = [_]BootFailure{.{
+        .module_name = "BootWithNote",
+        .diagnostic = .{
+            .severity = .@"error",
+            .code = .unbound_variable,
+            .span = SourceSpan.init(SourcePos.init(bootFileId(0), 2, 5), SourcePos.init(bootFileId(0), 2, 6)),
+            .message = "variable missing",
+            .notes = &notes,
+        },
+    }};
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try Session.writeBootFailureReport(
+        alloc,
+        &out.writer,
+        modules[0..],
+        prelude,
+        failures[0..],
+        error.CompilationFailed,
+    );
+    const rendered = try out.toOwnedSlice();
+    defer alloc.free(rendered);
+
+    try testing.expect(std.mem.indexOf(u8, rendered, "variable missing") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "this note must survive") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "BootWithNote") != null);
+}
+
+test "session: fatal boot failure returns InitFailed and renders diagnostics (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const modules = [_]BootModule{.{
+        .module_name = "BrokenBoot",
+        .source = "module BrokenBoot where\nbroken x = x + unboundBootName\n",
+    }};
+    const prelude = BootModule{
+        .module_name = "Prelude",
+        .source = "module Prelude where\n",
+    };
+
+    var report: std.Io.Writer.Allocating = .init(alloc);
+    defer report.deinit();
+    try testing.expectError(
+        SessionError.InitFailed,
+        Session.initWithBootStack(alloc, testing.io, modules[0..], prelude, &report.writer),
+    );
+    const rendered = try report.toOwnedSlice();
+    defer alloc.free(rendered);
+
+    try testing.expect(std.mem.indexOf(u8, rendered, "BrokenBoot") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "error[") != null);
+}
+
+test "session: writeBootFailureReport with no failures does not blame module 0 (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const modules = [_]BootModule{.{
+        .module_name = "RHC.Prim",
+        .source = "module RHC.Prim where\n",
+    }};
+    const prelude = BootModule{
+        .module_name = "Prelude",
+        .source = "module Prelude where\n",
+    };
+
+    // With modules present, the fallback span must not resolve to the
+    // first boot module (file ID 0 is the invalid sentinel, not RHC.Prim).
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try Session.writeBootFailureReport(
+            alloc,
+            &out.writer,
+            modules[0..],
+            prelude,
+            &.{},
+            CompileError.OutOfMemory,
+        );
+        const rendered = try out.toOwnedSlice();
+        defer alloc.free(rendered);
+
+        try testing.expect(std.mem.indexOf(u8, rendered, "REPL boot failed (OutOfMemory)") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<unknown>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "RHC.Prim") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Prelude") == null);
+    }
+
+    // With an empty module list, file ID 0 must not alias the Prelude.
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try Session.writeBootFailureReport(
+            alloc,
+            &out.writer,
+            &.{},
+            prelude,
+            &.{},
+            CompileError.OutOfMemory,
+        );
+        const rendered = try out.toOwnedSlice();
+        defer alloc.free(rendered);
+
+        try testing.expect(std.mem.indexOf(u8, rendered, "REPL boot failed (OutOfMemory)") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<unknown>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Prelude") == null);
+    }
+}
+
+test "session: boot failure report write error falls back to plain line (#973)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const modules = [_]BootModule{.{
+        .module_name = "BrokenBoot",
+        .source = "module BrokenBoot where\nbroken x = x + unboundBootName\n",
+    }};
+    const prelude = BootModule{
+        .module_name = "Prelude",
+        .source = "module Prelude where\n",
+    };
+
+    // Rejects the formatted diagnostic report to exercise the fallback
+    // path, while capturing the allocation-free plain failure line.
+    const RejectingWriter = struct {
+        captured: [128]u8 = undefined,
+        captured_len: usize = 0,
+
+        pub fn writeAll(self: *@This(), bytes: []const u8) error{WriteFailed}!void {
+            _ = self;
+            _ = bytes;
+            return error.WriteFailed;
+        }
+
+        pub fn writeByte(self: *@This(), byte: u8) error{WriteFailed}!void {
+            _ = self;
+            _ = byte;
+            return error.WriteFailed;
+        }
+
+        pub fn print(self: *@This(), comptime fmt: []const u8, args: anytype) error{WriteFailed}!void {
+            const rendered = std.fmt.bufPrint(&self.captured, fmt, args) catch return error.WriteFailed;
+            self.captured_len = rendered.len;
+        }
+
+        fn text(self: *const @This()) []const u8 {
+            return self.captured[0..self.captured_len];
+        }
+    };
+
+    var writer = RejectingWriter{};
+    try testing.expectError(
+        SessionError.InitFailed,
+        Session.initWithBootStack(alloc, testing.io, modules[0..], prelude, &writer),
+    );
+    try testing.expectEqualStrings("REPL boot failed (CompilationFailed)\n", writer.text());
+}
+
+test "session: mergeBootModuleTypeMaps releases per-module maps (#973)" {
+    const alloc = testing.allocator;
+
+    var dest_class_env = ClassEnv.init(alloc);
+    defer dest_class_env.deinit();
+    var dest_dict_names: DictNameMap = .empty;
+    defer dest_dict_names.deinit(alloc);
+
+    var src_class_env = ClassEnv.init(alloc);
+    try src_class_env.addClass(.{
+        .name = .{ .base = "Widget", .unique = .{ .value = 42 } },
+        .tyvar = 1,
+        .superclasses = &.{},
+        .methods = &.{},
+        .dict_con_name = .{ .base = "MkDict$Widget", .unique = .{ .value = 43 } },
+    });
+    var src_dict_names: DictNameMap = .empty;
+    try src_dict_names.put(alloc, .{
+        .class_unique = 42,
+        .head_name = "Int",
+    }, .{ .base = "dWidgetInt", .unique = .{ .value = 44 } });
+
+    try Session.mergeBootModuleTypeMaps(
+        alloc,
+        &dest_class_env,
+        &dest_dict_names,
+        &src_class_env,
+        &src_dict_names,
+    );
+
+    try testing.expect(dest_class_env.lookupClass(42) != null);
+    try testing.expectEqual(@as(usize, 1), dest_dict_names.count());
 }

@@ -434,6 +434,17 @@ test "cli e2e: rhc grin resolves the full Prelude (show/++) — #867" {
     try expectContains(result.stdout, "GRIN Program");
 }
 
+test "cli e2e: Data.List (++) works with Data.Char import in boot stack (#973)" {
+    // Data.List imports Data.Char.isSpace; if the boot stack silently drops
+    // Data.List, `(++)` disappears and the REPL reports `unknown operator`.
+    const result = try runRepl(testing.allocator, "\"a\" ++ \"b\"\n");
+    defer result.deinit(testing.allocator);
+
+    try expectContains(result.stdout, "\"ab\"");
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "unknown operator") == null);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+}
+
 // ── Multi-module builds ──────────────────────────────────────────────────
 
 test "cli e2e: two modules with an instance at the same line/column — #962" {
