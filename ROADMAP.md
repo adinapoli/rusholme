@@ -149,6 +149,7 @@
 | [#291](https://github.com/adinapoli/rusholme/issues/291) | Research: Evaluate benchmarking libraries (zBench, poop) | — | :green_circle: |
 | [#292](https://github.com/adinapoli/rusholme/issues/292) | Research: Evaluate CLI argument parsing libraries (zig-clap, yazap, zli) | — | :green_circle: |
 | [#295](https://github.com/adinapoli/rusholme/issues/295) | Research: Evaluate alternative allocators for compilation phases | — | :white_circle: |
+| [#971](https://github.com/adinapoli/rusholme/issues/971) | Update to Zig 0.17 | — | :white_circle: |
 
 ### Epic [#3](https://github.com/adinapoli/rusholme/issues/3): Structured Error Diagnostics
 
@@ -160,9 +161,6 @@
 | [#20](https://github.com/adinapoli/rusholme/issues/20) | Implement terminal diagnostic renderer with source snippets | [#18](https://github.com/adinapoli/rusholme/issues/18) | :green_circle: |
 | [#21](https://github.com/adinapoli/rusholme/issues/21) | Implement JSON diagnostic renderer | [#18](https://github.com/adinapoli/rusholme/issues/18) | :green_circle: |
 | [#89](https://github.com/adinapoli/rusholme/issues/89) | Terminal Renderer: Source Code Snippets with Context | [#20](https://github.com/adinapoli/rusholme/issues/20) | :green_circle: |
-| [#80](https://github.com/adinapoli/rusholme/issues/80) | #18: Define Diagnostic ADT (errors as structured data, not strings) | — | :green_circle: |
-| [#81](https://github.com/adinapoli/rusholme/issues/81) | ci: Upgrade install-nix-action v23 → v31 | — | :green_circle: |
-| [#83](https://github.com/adinapoli/rusholme/issues/83) | docs: add status badges to README | — | :green_circle: |
 
 ### Epic [#11](https://github.com/adinapoli/rusholme/issues/11): Testing Infrastructure
 
@@ -176,6 +174,8 @@
 | [#460](https://github.com/adinapoli/rusholme/issues/460) | e2e runner: capture and assert stderr output | [#64](https://github.com/adinapoli/rusholme/issues/64) | :green_circle: |
 | [#462](https://github.com/adinapoli/rusholme/issues/462) | Add M2 Prelude reminder for enabling e2e tests | [#64](https://github.com/adinapoli/rusholme/issues/64) | :white_circle: |
 | [#956](https://github.com/adinapoli/rusholme/issues/956) | Bench suite reports phantom double-digit regressions from unrelated boot-library growth | [#109](https://github.com/adinapoli/rusholme/issues/109) | :white_circle: |
+| [#620](https://github.com/adinapoli/rusholme/issues/620) | Unit tests with JIT eval must disable show-wrapping to avoid IPC deadlock | — | :white_circle: |
+| [#932](https://github.com/adinapoli/rusholme/issues/932) | repl-tests run step prints "failed command" on a passing build and corrupts progress output | — | :white_circle: |
 
 ### Epic [#106](https://github.com/adinapoli/rusholme/issues/106): Zero-Leak Compiler
 
@@ -186,6 +186,7 @@
 | [#109](https://github.com/adinapoli/rusholme/issues/109) | Add Valgrind CI step for C interop leak detection | [#107](https://github.com/adinapoli/rusholme/issues/107) | :white_circle: |
 | [#110](https://github.com/adinapoli/rusholme/issues/110) | Document zero-leak policy in CONTRIBUTING.md and DESIGN.md | [#107](https://github.com/adinapoli/rusholme/issues/107) | :green_circle: |
 | [#246](https://github.com/adinapoli/rusholme/issues/246) | infra: Audit usages of `while(true)` for potential improvements | — | :green_circle: |
+| [#741](https://github.com/adinapoli/rusholme/issues/741) | Session/ReplServer leak all state under a checked allocator (deinit incomplete) | — | :white_circle: |
 
 ---
 
@@ -216,7 +217,6 @@
 | [#31](https://github.com/adinapoli/rusholme/issues/31) | Implement parser: patterns | [#29](https://github.com/adinapoli/rusholme/issues/29) | :green_circle: |
 | [#32](https://github.com/adinapoli/rusholme/issues/32) | Implement parser: type expressions | [#29](https://github.com/adinapoli/rusholme/issues/29) | :green_circle: |
 | [#33](https://github.com/adinapoli/rusholme/issues/33) | Implement parser: class and instance declarations, deriving | [#29](https://github.com/adinapoli/rusholme/issues/29), [#32](https://github.com/adinapoli/rusholme/issues/32) | :green_circle: |
-| [#82](https://github.com/adinapoli/rusholme/issues/82) | #23: Define lexer token types for Haskell | — | :green_circle: |
 | [#133](https://github.com/adinapoli/rusholme/issues/133) | Implement parser: list literals | [#29](https://github.com/adinapoli/rusholme/issues/29) | :green_circle: |
 | [#134](https://github.com/adinapoli/rusholme/issues/134) | Implement parser: tuple types and expressions | [#29](https://github.com/adinapoli/rusholme/issues/29) | :green_circle: |
 | [#135](https://github.com/adinapoli/rusholme/issues/135) | Implement parser: record syntax | [#29](https://github.com/adinapoli/rusholme/issues/29) | :green_circle: |
@@ -260,6 +260,7 @@
 | [#543](https://github.com/adinapoli/rusholme/issues/543) | Layout processor injects virtual tokens inside parenthesized contexts | [#26](https://github.com/adinapoli/rusholme/issues/26) | :green_circle: |
 | [#736](https://github.com/adinapoli/rusholme/issues/736) | desugar: LeftSection / RightSection / Negate still emit placeholder Vars | [#149](https://github.com/adinapoli/rusholme/issues/149) | :green_circle: |
 | [#737](https://github.com/adinapoli/rusholme/issues/737) | typechecker: remove dead LeftSection/RightSection/Negate arms after #736 | [#736](https://github.com/adinapoli/rusholme/issues/736) | :white_circle: |
+| [#823](https://github.com/adinapoli/rusholme/issues/823) | parser: accept T(..) and T(C1, C2) constructor lists in import specs | — | :white_circle: |
 
 
 ### CLI
@@ -315,6 +316,11 @@
 | [#37](https://github.com/adinapoli/rusholme/issues/37) | Implement type class resolution and dictionary passing | [#36](https://github.com/adinapoli/rusholme/issues/36), [#153](https://github.com/adinapoli/rusholme/issues/153) | :green_circle: |
 | [#38](https://github.com/adinapoli/rusholme/issues/38) | Implement desugarer / elaborator (typed AST → Core IR) | [#36](https://github.com/adinapoli/rusholme/issues/36), [#153](https://github.com/adinapoli/rusholme/issues/153) | :green_circle: |
 | [#541](https://github.com/adinapoli/rusholme/issues/541) | User-defined operators not resolved when used in expressions | [#149](https://github.com/adinapoli/rusholme/issues/149) | :green_circle: |
+| [#664](https://github.com/adinapoli/rusholme/issues/664) | Lambda lifter: recursive where helpers and multi-binding where clauses not fully supported | [#623](https://github.com/adinapoli/rusholme/issues/623) | :white_circle: |
+| [#909](https://github.com/adinapoli/rusholme/issues/909) | Overloaded integer literal patterns (match via fromInteger + Eq) | [#140](https://github.com/adinapoli/rusholme/issues/140) | :white_circle: |
+| [#910](https://github.com/adinapoli/rusholme/issues/910) | Overloaded floating-point literals via fromRational | [#140](https://github.com/adinapoli/rusholme/issues/140) | :white_circle: |
+| [#911](https://github.com/adinapoli/rusholme/issues/911) | Golden harness cannot typecheck expression-position numeric literals | — | :white_circle: |
+| [#912](https://github.com/adinapoli/rusholme/issues/912) | NoImplicitPrelude modules cannot use overloaded literals via custom fromInteger | [#140](https://github.com/adinapoli/rusholme/issues/140) | :white_circle: |
 
 ### Epic [#5](https://github.com/adinapoli/rusholme/issues/5): Core IR (System F_C)
 
@@ -342,6 +348,13 @@
 | [#309](https://github.com/adinapoli/rusholme/issues/309) | Implement list comprehension (ListComp) support | [#38](https://github.com/adinapoli/rusholme/issues/38) | :green_circle: |
 | [#679](https://github.com/adinapoli/rusholme/issues/679) | Implement `deriving` mechanism for stock classes (`Eq`, `Ord`, `Show`, `Bounded`, `Enum`) and newtype strategy | [#33](https://github.com/adinapoli/rusholme/issues/33), [#530](https://github.com/adinapoli/rusholme/issues/530) | :green_circle: |
 | [#680](https://github.com/adinapoli/rusholme/issues/680) | Implement `deriving Generic` / `Generic1` and `GHC.Generics` compatibility module | [#679](https://github.com/adinapoli/rusholme/issues/679), [#655](https://github.com/adinapoli/rusholme/issues/655) | :white_circle: |
+| [#705](https://github.com/adinapoli/rusholme/issues/705) | Implement newtype deriving strategy via coerce (H2010 §11.2) | [#679](https://github.com/adinapoli/rusholme/issues/679) | :white_circle: |
+| [#714](https://github.com/adinapoli/rusholme/issues/714) | Enum deriving: switch enumFromThen/enumFromThenTo from explicit case-match to recursive approach | [#679](https://github.com/adinapoli/rusholme/issues/679) | :white_circle: |
+| [#772](https://github.com/adinapoli/rusholme/issues/772) | Exhaustiveness checking: cross-module constructor signatures | [#378](https://github.com/adinapoli/rusholme/issues/378) | :white_circle: |
+| [#773](https://github.com/adinapoli/rusholme/issues/773) | Pattern match: compile to optimal decision trees (Maranget §3-5) | [#378](https://github.com/adinapoli/rusholme/issues/378) | :white_circle: |
+| [#804](https://github.com/adinapoli/rusholme/issues/804) | core: always-inline Prelude primop wrappers | — | :white_circle: |
+| [#818](https://github.com/adinapoli/rusholme/issues/818) | simplify.zig: decision-tree style known-constructor case elimination | — | :white_circle: |
+| [#861](https://github.com/adinapoli/rusholme/issues/861) | Refutable let/where pattern bindings fall through on mismatch (error-in-let-RHS not linked) | — | :white_circle: |
 
 ### Epic [#6](https://github.com/adinapoli/rusholme/issues/6): GRIN IR and Core→GRIN Translation
 
@@ -358,6 +371,8 @@
 | [#347](https://github.com/adinapoli/rusholme/issues/347) | Implement proper backpatching for recursive let bindings in GRIN translator | [#314](https://github.com/adinapoli/rusholme/issues/314) | :green_circle: |
 | [#747](https://github.com/adinapoli/rusholme/issues/747) | Multi-binding `let` (incl. let-qualifier) miscompiles/segfaults | [#149](https://github.com/adinapoli/rusholme/issues/149), [#347](https://github.com/adinapoli/rusholme/issues/347) | :green_circle: |
 | [#753](https://github.com/adinapoli/rusholme/issues/753) | Rec lowering: backpatch chain runs in source order, not dependency order | [#347](https://github.com/adinapoli/rusholme/issues/347), [#747](https://github.com/adinapoli/rusholme/issues/747) | :green_circle: |
+| [#732](https://github.com/adinapoli/rusholme/issues/732) | Research: GRIN-level eval/apply vs inline LLVM eval loop (sub-issue of #520) | — | :white_circle: |
+| [#770](https://github.com/adinapoli/rusholme/issues/770) | Constructor wrappers (#386): verify/implement interpreter & REPL path | [#386](https://github.com/adinapoli/rusholme/issues/386) | :white_circle: |
 
 ### Epic: PrimOps and Runtime System (Decision #0001)
 
@@ -379,6 +394,7 @@
 | [#344](https://github.com/adinapoli/rusholme/issues/344) | Implement FFI bridge (ccall PrimOp) | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
 | [#387](https://github.com/adinapoli/rusholme/issues/387) | Implement proper write() for runtime IO primitives | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
 | [#542](https://github.com/adinapoli/rusholme/issues/542) | Add missing RTS implementations for neg_Int, abs_Int, quot_Int, rem_Int | [#330](https://github.com/adinapoli/rusholme/issues/330) | :green_circle: |
+| [#768](https://github.com/adinapoli/rusholme/issues/768) | ccall: dispatch RTS symbols on the interpreter/JIT path | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
 
 ### Epic [#280](https://github.com/adinapoli/rusholme/issues/280): Rusholme Run-Time System (RTS)
 
@@ -462,7 +478,7 @@
 | [#947](https://github.com/adinapoli/rusholme/issues/947) | Pure payload inside a multiply-performed IO action is recomputed on every perform (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
 | [#927](https://github.com/adinapoli/rusholme/issues/927) | No `Show` instance for tuples — `print (x, y)` does not compile (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#928](https://github.com/adinapoli/rusholme/issues/928) | Prelude/`Data.List` gaps: `maximum`, `minimum`, `sort`, `sortBy`, `nub`, `foldl'` (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
-| [#970](https://github.com/adinapoli/rusholme/issues/970) | Prelude breadth: 31 everyday list functions still not in scope (`elem`, `zip`, `lookup`, `span`, …) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928), [#952](https://github.com/adinapoli/rusholme/issues/952) | :yellow_circle: |
+| [#970](https://github.com/adinapoli/rusholme/issues/970) | Prelude breadth: 31 everyday list functions still not in scope (`elem`, `zip`, `lookup`, `span`, …) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928), [#952](https://github.com/adinapoli/rusholme/issues/952) | :green_circle: |
 | [#929](https://github.com/adinapoli/rusholme/issues/929) | `show` on a `String` renders a character list instead of a quoted string (`Show` needs `showList`) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
 | [#930](https://github.com/adinapoli/rusholme/issues/930) | `Show` instances for tuple widths 6..15 (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#927](https://github.com/adinapoli/rusholme/issues/927) | :green_circle: |
 | [#948](https://github.com/adinapoli/rusholme/issues/948) | Class default methods crash when reached through a context-carrying instance dictionary (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
@@ -475,6 +491,19 @@
 | [#961](https://github.com/adinapoli/rusholme/issues/961) | Parse errors are discarded by the multi-module parse phase, surfacing as misleading downstream errors | — | :green_circle: |
 | [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :white_circle: |
 | [#973](https://github.com/adinapoli/rusholme/issues/973) | REPL boot set omits Data.Char: a `Data.List → Data.Char` import silently drops the whole module (`++` unknown) (found while implementing [#970](https://github.com/adinapoli/rusholme/issues/970)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :white_circle: |
+| [#767](https://github.com/adinapoli/rusholme/issues/767) | ccall: derive C signatures from declared Haskell types (drop RTS symbol allowlist) | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
+| [#787](https://github.com/adinapoli/rusholme/issues/787) | rts: growable shadow-stack buffer (replace fixed 8 MB cap) | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
+| [#789](https://github.com/adinapoli/rusholme/issues/789) | backend: emit shadow-stack tracking in __rhc_force and __rhc_apply helpers | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
+| [#790](https://github.com/adinapoli/rusholme/issues/790) | backend: per-*Node liveness analysis to avoid shadow-stack over-rooting | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
+| [#799](https://github.com/adinapoli/rusholme/issues/799) | backend: tail-call self-recursive monomorphic functions | — | :white_circle: |
+| [#800](https://github.com/adinapoli/rusholme/issues/800) | backend: elide __rhc_force when scrutinee is statically WHNF | — | :white_circle: |
+| [#801](https://github.com/adinapoli/rusholme/issues/801) | rts: drop n_fields from Node header + low-bit pointer tagging | — | :white_circle: |
+| [#813](https://github.com/adinapoli/rusholme/issues/813) | Int wraps at 63 bits (tagged immediates) — diverges from GHC's 64-bit Int | — | :white_circle: |
+| [#815](https://github.com/adinapoli/rusholme/issues/815) | Per-module LLVM IR fails the verifier: cross-module/context function references | [#436](https://github.com/adinapoli/rusholme/issues/436) | :white_circle: |
+| [#816](https://github.com/adinapoli/rusholme/issues/816) | Extend cheap-thunk speculation beyond +/-/* binary ops | — | :white_circle: |
+| [#817](https://github.com/adinapoli/rusholme/issues/817) | Generalise return-value unboxing: CPR-only workers, Bool/enum results, product CPR | — | :white_circle: |
+| [#840](https://github.com/adinapoli/rusholme/issues/840) | Cache-only codegen blocked by tag-registry / __rhc_force coverage of cached modules | [#815](https://github.com/adinapoli/rusholme/issues/815) | :white_circle: |
+| [#908](https://github.com/adinapoli/rusholme/issues/908) | REPL incremental codegen cannot dispatch Lam-bodied dictionary methods for boot-defined dictionaries | — | :white_circle: |
 
 ### Epic [#515](https://github.com/adinapoli/rusholme/issues/515): Support Laziness (Call-by-Need Evaluation)
 
@@ -488,8 +517,20 @@
 | [#546](https://github.com/adinapoli/rusholme/issues/546) | Lazy arguments for partial/over-saturated/higher-order applications | [#517](https://github.com/adinapoli/rusholme/issues/517) | :green_circle: |
 | [#549](https://github.com/adinapoli/rusholme/issues/549) | Lazy wrapping for primop arguments | [#545](https://github.com/adinapoli/rusholme/issues/545) | :white_circle: |
 | [#551](https://github.com/adinapoli/rusholme/issues/551) | Lazy arguments for higher-order function applications | [#546](https://github.com/adinapoli/rusholme/issues/546) | :white_circle: |
+| [#519](https://github.com/adinapoli/rusholme/issues/519) | Call-by-need for top-level CAFs (Constant Applicative Forms) | — | :white_circle: |
+| [#521](https://github.com/adinapoli/rusholme/issues/521) | Blackhole detection for self-referential thunk forcing | — | :white_circle: |
+| [#913](https://github.com/adinapoli/rusholme/issues/913) | GRIN: nested-application arguments in lazy positions are evaluated eagerly | — | :white_circle: |
 
 ---
+
+## Epic [#754](https://github.com/adinapoli/rusholme/issues/754): From 'toy' to 'half toy'
+
+> Tracks the "half toy" bar (benchmark-credible compute, correctness foot-guns, Prelude completeness).
+> Follow-on epic #845 tracks the path from half-toy to compile-from-Hackage.
+
+| # | Issue | Deps | Status |
+|---|-------|------|--------|
+| [#754](https://github.com/adinapoli/rusholme/issues/754) | Epic: Bring Rusholme back to 'half toy' — benchmark-credible compute + correctness foot-guns + Prelude completeness | — | :white_circle: |
 
 ## M2: Basic Programs
 
@@ -550,6 +591,7 @@ Previous issues #58–#61 (hardcoded Prelude stubs) are closed as superseded —
 | [#567](https://github.com/adinapoli/rusholme/issues/567) | Parser: support parenthesised-pattern LHS in function bindings | — | :green_circle: |
 | [#591](https://github.com/adinapoli/rusholme/issues/591) | Wire Prelude into REPL session for WASM target | [#529](https://github.com/adinapoli/rusholme/issues/529) | :green_circle: |
 | [#592](https://github.com/adinapoli/rusholme/issues/592) | GRIN evaluator drops first IO action with eta-reduced bindings in do-blocks | [#591](https://github.com/adinapoli/rusholme/issues/591) | :green_circle: |
+| [#739](https://github.com/adinapoli/rusholme/issues/739) | prelude: adding (!!) breaks #660 class-default e2e at runtime | — | :white_circle: |
 
 ### Epic [#14](https://github.com/adinapoli/rusholme/issues/14): Memory Management (Arena → Immix GC)
 
@@ -612,6 +654,7 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#654](https://github.com/adinapoli/rusholme/issues/654) | Create `rhc-internal` boot package (magic types + primitive instances) | [#653](https://github.com/adinapoli/rusholme/issues/653), Phase 0 complete | :white_circle: |
 | [#655](https://github.com/adinapoli/rusholme/issues/655) | Create `base` boot package (pure Haskell standard library) | [#654](https://github.com/adinapoli/rusholme/issues/654) | :white_circle: |
 | [#656](https://github.com/adinapoli/rusholme/issues/656) | Shrink `known.zig` and `env.zig` to boot package names only | [#655](https://github.com/adinapoli/rusholme/issues/655), [#652](https://github.com/adinapoli/rusholme/issues/652) | :white_circle: |
+| [#837](https://github.com/adinapoli/rusholme/issues/837) | Milestone 1b: pre-install boot packages into rhc-store at build time | [#652](https://github.com/adinapoli/rusholme/issues/652) | :white_circle: |
 
 #### Phase 3 — base as pure Haskell (stub)
 
@@ -657,6 +700,8 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#76](https://github.com/adinapoli/rusholme/issues/76) | Implement REPL auto-completion and multi-line input | [#75](https://github.com/adinapoli/rusholme/issues/75) | :green_circle: |
 | [#487](https://github.com/adinapoli/rusholme/issues/487) | REPL stdin reader drops first byte of subsequent lines in piped mode | [#75](https://github.com/adinapoli/rusholme/issues/75) | :green_circle: |
 | [#514](https://github.com/adinapoli/rusholme/issues/514) | Show type error diagnostics in REPL :type command | [#75](https://github.com/adinapoli/rusholme/issues/75) | :green_circle: |
+| [#499](https://github.com/adinapoli/rusholme/issues/499) | Browser REPL: multiline :{ / :} blocks not working like native CLI | — | :white_circle: |
+| [#506](https://github.com/adinapoli/rusholme/issues/506) | Simple anonymous lambda application doesn't work in the REPL | — | :white_circle: |
 
 ### Epic: Multi-Backend Architecture
 
@@ -666,6 +711,12 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#336](https://github.com/adinapoli/rusholme/issues/336) | Investigate running rusholme on GraalVM via Sulong | [#395](https://github.com/adinapoli/rusholme/issues/395) | :green_circle: |
 | [#397](https://github.com/adinapoli/rusholme/issues/397) | Investigate: GraalVM build integration and Nix packaging | [#395](https://github.com/adinapoli/rusholme/issues/395) | :white_circle: |
 | [#398](https://github.com/adinapoli/rusholme/issues/398) | Research: GraalVM backend testing strategy for CI | [#395](https://github.com/adinapoli/rusholme/issues/395) | :white_circle: |
+
+### Epic [#709](https://github.com/adinapoli/rusholme/issues/709): Native rusholme-lsp Language Server
+
+| # | Issue | Deps | Status |
+|---|-------|------|--------|
+| [#709](https://github.com/adinapoli/rusholme/issues/709) | Epic: Native rusholme-lsp Language Server | — | :white_circle: |
 
 ### Epic [#16](https://github.com/adinapoli/rusholme/issues/16): WebAssembly Output
 
@@ -680,6 +731,7 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#472](https://github.com/adinapoli/rusholme/issues/472) | Implement WASM module linking | [#77](https://github.com/adinapoli/rusholme/issues/77) | :white_circle: |
 | [#78](https://github.com/adinapoli/rusholme/issues/78) | Port Zig runtime to WebAssembly (WASI) | [#77](https://github.com/adinapoli/rusholme/issues/77), [#56](https://github.com/adinapoli/rusholme/issues/56) | :white_circle: |
 | [#79](https://github.com/adinapoli/rusholme/issues/79) | Run compiled Haskell in the browser via Wasm | [#78](https://github.com/adinapoli/rusholme/issues/78) | :white_circle: |
+| [#626](https://github.com/adinapoli/rusholme/issues/626) | WASM REPL: user-defined recursive functions fail with TypeMismatch | — | :white_circle: |
 
 ---
 
