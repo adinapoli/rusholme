@@ -349,6 +349,7 @@ pub const Session = struct {
 
     /// Release all session resources.
     pub fn deinit(self: *Session) void {
+        self.pipeline.deinit();
         // GrinEngine has no deinit; only JitEngine does.
         if (!is_wasi) self.engine.deinit();
         self.accumulated_spec_env.deinit(self.allocator);

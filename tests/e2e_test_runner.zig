@@ -628,3 +628,47 @@ test "e2e: e2e_976_div_zero_runtime -O0 (#976)" {
 test "e2e: e2e_823_do_blocks (#823)" {
     try testE2e(std.testing.allocator, "e2e_823_do_blocks");
 }
+
+test "e2e: e2e_954_seq_error_second (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_error_second");
+}
+
+test "e2e: e2e_954_seq_error_order (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_error_order");
+}
+
+test "e2e: e2e_954_seq_demand_order (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_demand_order");
+}
+
+test "e2e: e2e_954_seq_partial (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_partial");
+}
+
+test "e2e: e2e_954_seq_shadow (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_shadow");
+}
+
+test "e2e: e2e_954_seq_local_shadow (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_local_shadow");
+}
+
+test "e2e: e2e_954_seq_var_force (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_var_force");
+}
+
+test "e2e: e2e_954_seq_top_level_shadow (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_top_level_shadow");
+}
+
+test "e2e: e2e_954_seq_top_level_shadow_lazy (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_top_level_shadow_lazy");
+}
+
+test "e2e: e2e_954_seq_local_shadow_lazy (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_local_shadow_lazy");
+}
+
+test "e2e: e2e_954_seq_alias_demand_order (#954)" {
+    try testE2e(std.testing.allocator, "e2e_954_seq_alias_demand_order");
+}

@@ -28,6 +28,7 @@ module RHC.Prim
     , primPutChar, primPutStr, primPutStrLn
     , primPureIO
     , primError
+    , primSeq
     , intToChar, charToInt
     ) where
 
@@ -112,3 +113,4 @@ foreign import prim "primPureIO"    primPureIO   :: a -> IO a
 -- ── Diverging ────────────────────────────────────────────────────────
 
 foreign import prim "error"     primError    :: [Char] -> a
+foreign import prim "seq"       primSeq      :: a -> b -> b

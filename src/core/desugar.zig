@@ -498,9 +498,16 @@ pub fn desugarModule(
                     // via string equality. Validated above.
                     fp.primop_name;
 
+                // `seq` gets the stable PrimOp unique (#954): Core→GRIN and
+                // demand analysis recognise the canonical primitive by this
+                // identity rather than by the source name "seq".
+                const primop_unique: ?u64 = if (primop_mod.PrimOp.fromString(canonical_base)) |op| switch (op) {
+                    .seq => primop_mod.PrimOpRegistry.getName(op).unique.value,
+                    else => null,
+                } else null;
                 const primop_name = Name{
                     .base = canonical_base,
-                    .unique = ctx.u_supply.fresh(),
+                    .unique = .{ .value = primop_unique orelse ctx.u_supply.fresh().value },
                 };
 
                 // Build the lambda wrapper: \x1 -> \x2 -> ... -> primop x1 x2 ...

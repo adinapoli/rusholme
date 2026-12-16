@@ -747,6 +747,18 @@ pub fn initBuiltinsWithPreludeFilter(
         try env.bind(Known.Fn.@"error", .{ .binders = try dupeIds(alloc, &.{a_id}), .constraints = &.{}, .body = error_ty });
     }
 
+    // seq : forall a b. a -> b -> b (#954)
+    {
+        const a_id: u64 = 10006;
+        const b_id: u64 = 10007;
+        const a_name = Name{ .base = "a", .unique = .{ .value = a_id } };
+        const b_name = Name{ .base = "b", .unique = .{ .value = b_id } };
+        const a_ty = rigidTy(a_name);
+        const b_ty = rigidTy(b_name);
+        const seq_ty = try funTy(a_ty, try funTy(b_ty, b_ty, alloc), alloc);
+        try env.bind(Known.Fn.seq, .{ .binders = try dupeIds(alloc, &.{ a_id, b_id }), .constraints = &.{}, .body = seq_ty });
+    }
+
     // undefined : forall a. a
     if (filterAllowsValue(filter, "undefined")) {
         const a_id: u64 = 10005;
@@ -1065,6 +1077,29 @@ test "initBuiltins: bindings are polymorphic where expected" {
         }
     }
     try testing.expect(found_poly);
+}
+
+test "initBuiltins: seq is polymorphic (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = try TyEnv.init(alloc);
+    defer env.deinit();
+    var u_supply = UniqueSupply{};
+    try initBuiltins(&env, &u_supply, false);
+
+    const scheme = env.lookupScheme(Known.Fn.seq.unique) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), scheme.binders.len);
+    try testing.expect(scheme.body == .Fun);
+    try testing.expect(scheme.body.Fun.res.* == .Fun);
+
+    // seq is suppressed under NoImplicitPrelude.
+    var no_prelude_env = try TyEnv.init(alloc);
+    defer no_prelude_env.deinit();
+    var u_supply2 = UniqueSupply{};
+    try initBuiltins(&no_prelude_env, &u_supply2, true);
+    try testing.expect(no_prelude_env.lookupScheme(Known.Fn.seq.unique) == null);
 }
 
 test "initBuiltins: at least one binder exists" {

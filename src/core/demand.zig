@@ -26,6 +26,7 @@
 //!   demands(p)                      = true
 //!   demands(⊥)                      = true                  (vacuous: ⊥ never reaches WHNF)
 //!   demands(prim a1..an)           = ∃i. demands(ai)        (primops are strict)
+//!   demands(seq a b)               = demands(a)             (only first arg; #954)
 //!   demands(f a1..an) | saturated  = ∃i. strict(f,i) ∧ demands(ai)
 //!   demands(f a1..an) | partial    = false                  (P-node is WHNF)
 //!   demands(case s of alts)        = demands(s) ∨ ∀alt. demands(alt)
@@ -44,6 +45,7 @@ const known = @import("../naming/known.zig");
 // primops appear in Core with renamer-assigned uniques, so the canonical
 // name list in grin/primop.zig is the only reliable identification.
 const primop = @import("../grin/primop.zig");
+const seq_identity_mod = @import("seq.zig");
 const Expr = core.Expr;
 const Bind = core.Bind;
 const BindPair = core.BindPair;
@@ -158,6 +160,10 @@ pub fn analyse(
         }
     }
 
+    // Canonical `seq` identity (#954): raw primop, wrappers and aliases.
+    var seq_id = try seq_identity_mod.collect(alloc, programs);
+    defer seq_id.deinit(alloc);
+
     // ── Fixpoint ────────────────────────────────────────────────────
     var masks = StrictnessMap{};
     errdefer masks.deinit(alloc);
@@ -183,7 +189,7 @@ pub fn analyse(
             var mask: u64 = 0;
             for (info.params, 0..) |param, i| {
                 if (i >= 64) break;
-                if (demands(info.body, param, &fns, &aliases, &masks)) {
+                if (demands(info.body, param, &fns, &aliases, &masks, &seq_id)) {
                     mask |= @as(u64, 1) << @intCast(i);
                 }
             }
@@ -223,7 +229,7 @@ pub fn analyse(
     errdefer strict_lets.deinit(alloc);
     var lets_it = fns.iterator();
     while (lets_it.next()) |entry| {
-        try collectStrictLets(alloc, entry.value_ptr.body, &strict_lets, &fns, &aliases, &masks);
+        try collectStrictLets(alloc, entry.value_ptr.body, &strict_lets, &fns, &aliases, &masks, &seq_id);
     }
 
     return .{ .masks = masks, .strict_lets = strict_lets };
@@ -238,31 +244,32 @@ fn collectStrictLets(
     fns: *const std.AutoHashMapUnmanaged(u64, FnInfo),
     aliases: *const std.AutoHashMapUnmanaged(u64, u64),
     masks: *const StrictnessMap,
+    seq_id: *const seq_identity_mod.Identity,
 ) std.mem.Allocator.Error!void {
     switch (e.*) {
         .Var, .Lit, .Type, .Coercion => {},
-        .Lam => |l| try collectStrictLets(alloc, l.body, out, fns, aliases, masks),
+        .Lam => |l| try collectStrictLets(alloc, l.body, out, fns, aliases, masks, seq_id),
         .App => |a| {
-            try collectStrictLets(alloc, a.fn_expr, out, fns, aliases, masks);
-            try collectStrictLets(alloc, a.arg, out, fns, aliases, masks);
+            try collectStrictLets(alloc, a.fn_expr, out, fns, aliases, masks, seq_id);
+            try collectStrictLets(alloc, a.arg, out, fns, aliases, masks, seq_id);
         },
         .Case => |c| {
-            try collectStrictLets(alloc, c.scrutinee, out, fns, aliases, masks);
-            for (c.alts) |alt| try collectStrictLets(alloc, alt.body, out, fns, aliases, masks);
+            try collectStrictLets(alloc, c.scrutinee, out, fns, aliases, masks, seq_id);
+            for (c.alts) |alt| try collectStrictLets(alloc, alt.body, out, fns, aliases, masks, seq_id);
         },
         .Let => |l| {
             switch (l.bind) {
                 .NonRec => |pair| {
-                    if (demands(l.body, pair.binder.name.unique.value, fns, aliases, masks)) {
+                    if (demands(l.body, pair.binder.name.unique.value, fns, aliases, masks, seq_id)) {
                         try out.put(alloc, pair.binder.name.unique.value, {});
                     }
-                    try collectStrictLets(alloc, pair.rhs, out, fns, aliases, masks);
+                    try collectStrictLets(alloc, pair.rhs, out, fns, aliases, masks, seq_id);
                 },
                 .Rec => |pairs| for (pairs) |pair| {
-                    try collectStrictLets(alloc, pair.rhs, out, fns, aliases, masks);
+                    try collectStrictLets(alloc, pair.rhs, out, fns, aliases, masks, seq_id);
                 },
             }
-            try collectStrictLets(alloc, l.body, out, fns, aliases, masks);
+            try collectStrictLets(alloc, l.body, out, fns, aliases, masks, seq_id);
         },
     }
 }
@@ -387,6 +394,7 @@ fn demands(
     fns: *const std.AutoHashMapUnmanaged(u64, FnInfo),
     aliases: *const std.AutoHashMapUnmanaged(u64, u64),
     masks: *const StrictnessMap,
+    seq_id: *const seq_identity_mod.Identity,
 ) bool {
     if (isBottom(e)) return true;
     switch (e.*) {
@@ -399,21 +407,40 @@ fn demands(
             var cur = e;
             while (cur.* == .App) : (n_args += 1) cur = cur.App.fn_expr;
             if (cur.* != .Var) return false;
-            var head = cur.Var.name.unique.value;
+            // Resolve aliases to the defining function before classifying
+            // the head: `let s = seq in s a b` and `(+) = primAddInt` must
+            // be recognised by the target's identity, not the alias's
+            // source name.
+            const head = resolveAlias(aliases, cur.Var.name.unique.value);
             // Evaluating the application evaluates the head.
             if (head == p) return true;
 
-            // Resolve aliases to the defining function.
-            var hops: u8 = 0;
-            while (aliases.get(head)) |next| : (hops += 1) {
-                if (hops > 8) break;
-                head = next;
+            // `seq` is special (#954): evaluating `seq a b` forces only its
+            // first operand for demand-order purposes; the second operand
+            // stays lazy (marking it strict would let callers force both
+            // arguments eagerly and change observable error order). Only the
+            // canonical identity, after alias resolution, is the primitive:
+            // a user-defined or local function named `seq` is ordinary.
+            if (seq_id.contains(head)) {
+                // Partial `seq a` is a closure in WHNF and forces nothing.
+                if (n_args < 2) return false;
+                // The leftmost argument is the first operand.
+                var first_app = e;
+                while (first_app.App.fn_expr.* == .App) first_app = first_app.App.fn_expr;
+                return demands(first_app.App.arg, p, fns, aliases, masks, seq_id);
             }
 
             const strict_mask: u64 = blk: {
-                if (head < known.reserved_range_end or
-                    primop.PrimOp.fromString(cur.Var.name.base) != null)
-                {
+                // Raw primop heads carry fresh uniques, so their base name
+                // is the only handle on them. `seq` is excluded from this
+                // name-based path: only its canonical identity above is a
+                // primitive, and shadowed/local bindings named `seq` must
+                // not be treated as strict in every argument.
+                const named_primop = if (primop.PrimOp.fromString(cur.Var.name.base)) |op|
+                    op != .seq
+                else
+                    false;
+                if (head < known.reserved_range_end or named_primop) {
                     // Compiler primop: strict in all arguments.
                     break :blk ~@as(u64, 0);
                 }
@@ -431,29 +458,29 @@ fn demands(
             while (cur.* == .App) : (cur = cur.App.fn_expr) {
                 i -= 1;
                 if (i < 64 and (strict_mask >> @intCast(i)) & 1 == 1) {
-                    if (demands(cur.App.arg, p, fns, aliases, masks)) return true;
+                    if (demands(cur.App.arg, p, fns, aliases, masks, seq_id)) return true;
                 }
             }
             return false;
         },
 
         .Case => |case_expr| {
-            if (demands(case_expr.scrutinee, p, fns, aliases, masks)) return true;
+            if (demands(case_expr.scrutinee, p, fns, aliases, masks, seq_id)) return true;
             if (case_expr.alts.len == 0) return false;
             for (case_expr.alts) |alt| {
-                if (!demands(alt.body, p, fns, aliases, masks)) return false;
+                if (!demands(alt.body, p, fns, aliases, masks, seq_id)) return false;
             }
             return true;
         },
 
         .Let => |let| {
-            if (demands(let.body, p, fns, aliases, masks)) return true;
+            if (demands(let.body, p, fns, aliases, masks, seq_id)) return true;
             // If the body demands the bound variable, the RHS is forced.
             switch (let.bind) {
                 .NonRec => |pair| {
                     const x = pair.binder.name.unique.value;
-                    return demands(let.body, x, fns, aliases, masks) and
-                        demands(pair.rhs, p, fns, aliases, masks);
+                    return demands(let.body, x, fns, aliases, masks, seq_id) and
+                        demands(pair.rhs, p, fns, aliases, masks, seq_id);
                 },
                 .Rec => return false, // conservative
             }
@@ -715,4 +742,163 @@ test "demand: alias bindings inherit the target's strictness" {
 
     try testing.expectEqual(@as(u64, 0b11), masks.get(2000).?.strict);
     try testing.expectEqual(@as(u64, 0b11), masks.get(2001).?.strict);
+}
+
+test "demand: seq is strict only in its first operand (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // f y x = seq x y  — strict in x (param 1), lazy in y (param 0).
+    const y = testId("y", 1);
+    const x = testId("x", 2);
+    const seq_id = testId("seq", known.Fn.seq.unique.value);
+    const f = testId("f", 2000);
+
+    const seq_x = try app(alloc, try v(alloc, seq_id), try v(alloc, x));
+    const seq_x_y = try app(alloc, seq_x, try v(alloc, y));
+    const binds = try alloc.alloc(Bind, 1);
+    binds[0] = .{ .NonRec = .{
+        .binder = f,
+        .rhs = try lam(alloc, y, try lam(alloc, x, seq_x_y)),
+    } };
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = binds }};
+
+    var res = try analyse(testing.allocator, &progs);
+    defer res.deinit(testing.allocator);
+
+    // Bit 0 (y) clear, bit 1 (x) set.
+    try testing.expectEqual(@as(u64, 0b10), res.masks.get(f.name.unique.value).?.strict);
+}
+
+test "demand: user-defined seq is an ordinary function (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // myseq a b = b — a user-defined `seq` (fresh unique) is strict in its
+    // second parameter (bit 1), not first-only like the built-in.
+    const a = testId("a", 1);
+    const b = testId("b", 2);
+    const user_seq = testId("seq", 3000);
+
+    const binds = try alloc.alloc(Bind, 1);
+    binds[0] = .{ .NonRec = .{
+        .binder = user_seq,
+        .rhs = try lam(alloc, a, try lam(alloc, b, try v(alloc, b))),
+    } };
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = binds }};
+
+    var res = try analyse(testing.allocator, &progs);
+    defer res.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u64, 0b10), res.masks.get(user_seq.name.unique.value).?.strict);
+}
+
+test "demand: user-defined seq called in a body uses its own strictness (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // seq a b = b        — user-defined, strict in its second parameter.
+    // f y x = seq x y    — must inherit that strictness: strict in y (bit 0)
+    //                      only, not strict-in-all-arguments like a primop.
+    const a = testId("a", 1001);
+    const b = testId("b", 1002);
+    const y = testId("y", 1003);
+    const x = testId("x", 1004);
+    const user_seq = testId("seq", 3000);
+    const f = testId("f", 2000);
+
+    const call = try app(
+        alloc,
+        try app(alloc, try v(alloc, user_seq), try v(alloc, x)),
+        try v(alloc, y),
+    );
+    const binds = try alloc.alloc(Bind, 2);
+    binds[0] = .{ .NonRec = .{
+        .binder = user_seq,
+        .rhs = try lam(alloc, a, try lam(alloc, b, try v(alloc, b))),
+    } };
+    binds[1] = .{ .NonRec = .{
+        .binder = f,
+        .rhs = try lam(alloc, y, try lam(alloc, x, call)),
+    } };
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = binds }};
+
+    var res = try analyse(testing.allocator, &progs);
+    defer res.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u64, 0b10), res.masks.get(user_seq.name.unique.value).?.strict);
+    try testing.expectEqual(@as(u64, 0b01), res.masks.get(f.name.unique.value).?.strict);
+}
+
+test "demand: local parameter named seq is not a primop (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // f = \seq -> \y -> seq 1 y
+    // Calling the parameter `seq` forces only the parameter itself (head of
+    // the application); `y` is passed lazily and must not be marked strict.
+    const seq_param = testId("seq", 1001);
+    const y = testId("y", 1002);
+    const f = testId("f", 2000);
+
+    const call = try app(
+        alloc,
+        try app(alloc, try v(alloc, seq_param), try lit(alloc, 1)),
+        try v(alloc, y),
+    );
+    const binds = try alloc.alloc(Bind, 1);
+    binds[0] = .{ .NonRec = .{
+        .binder = f,
+        .rhs = try lam(alloc, seq_param, try lam(alloc, y, call)),
+    } };
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = binds }};
+
+    var res = try analyse(testing.allocator, &progs);
+    defer res.deinit(testing.allocator);
+
+    // Bit 0 (seq parameter) set, bit 1 (y) clear.
+    try testing.expectEqual(@as(u64, 0b01), res.masks.get(f.name.unique.value).?.strict);
+}
+
+test "demand: canonical seq reached through a let alias is first-operand-only (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // f = \y -> \x -> let s = seq in s x y
+    // The alias must be resolved before the canonical-seq check runs, so
+    // only the first operand `x` (bit 1) is demanded, not `y` (bit 0).
+    const y = testId("y", 1001);
+    const x = testId("x", 1002);
+    const s = testId("s", 1003);
+    const seq_id = testId("seq", known.Fn.seq.unique.value);
+    const f = testId("f", 2000);
+
+    const call = try app(
+        alloc,
+        try app(alloc, try v(alloc, s), try v(alloc, x)),
+        try v(alloc, y),
+    );
+    const let_expr = try alloc.create(Expr);
+    let_expr.* = .{ .Let = .{
+        .bind = .{ .NonRec = .{ .binder = s, .rhs = try v(alloc, seq_id) } },
+        .body = call,
+        .span = testSpan(),
+    } };
+    const binds = try alloc.alloc(Bind, 1);
+    binds[0] = .{ .NonRec = .{
+        .binder = f,
+        .rhs = try lam(alloc, y, try lam(alloc, x, let_expr)),
+    } };
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = binds }};
+
+    var res = try analyse(testing.allocator, &progs);
+    defer res.deinit(testing.allocator);
+
+    // Bit 0 (y) clear, bit 1 (x) set.
+    try testing.expectEqual(@as(u64, 0b10), res.masks.get(f.name.unique.value).?.strict);
 }

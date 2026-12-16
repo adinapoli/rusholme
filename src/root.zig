@@ -72,6 +72,7 @@ pub const core = struct {
     pub const demand = @import("core/demand.zig");
     pub const match_check = @import("core/match_check.zig");
     pub const simplify = @import("core/simplify.zig");
+    pub const seq_identity = @import("core/seq.zig");
 };
 
 pub const grin = struct {

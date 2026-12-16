@@ -34,7 +34,9 @@ update this table.
 | `error` | p012_error |
 | Prelude fn as HOF argument (regression) | p013_hof_prelude_arg (**xfail** — #764) |
 | `Bounded(..)` (`minBound`, `maxBound`) | p014_bounded (**xfail** — #765) |
-| `maximum`, `minimum`, `nub`, `sort`, `sortBy`, `foldl'` | p015_list_extras |
+| `maximum`, `minimum`, `nub`, `sort`, `sortBy`, `foldl'` | p015_list_extras, p027_foldl_strict, p029_foldl_strict_initial |
+| `seq` (returns second argument, forces first) | p025_seq, p026_seq_forces, p028_seq_semantics |
+| `foldl'` strict accumulator forcing | p029_foldl_strict_initial (initial-accumulator forcing; intended to discriminate strict from lazy `foldl'`, while p027 alone cannot because higher-order args are eager — see #551; structural Case test in `src/grin/translate.zig`) |
 | `Eq`/`Ord` class defaults and the container instances (lists, `Maybe`, `Ordering`, tuples) | p016_eq_ord |
 | `last`, `init`, `foldl1`, `foldr1`, `scanl`, `scanl1`, `scanr`, `scanr1` | p017_list_breadth |
 | `concatMap`, `and`, `or`, `any`, `all`, `iterate`, `repeat`, `cycle` | p017_list_breadth |

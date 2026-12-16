@@ -258,6 +258,13 @@ pub const PrimOp = enum(u16) {
     /// Type: a  (compiler bug if reached)
     unreachable_ = 401,
 
+    /// Force the first argument to WHNF, then return the second (#954).
+    /// Lowered structurally in Core→GRIN to a default-pattern Case whose
+    /// alternative holds the second argument, so that argument stays lazy
+    /// until the Case is entered and the first argument is forced.
+    /// Type: a -> b -> b
+    seq = 402,
+
     // ═══════════════════════════════════════════════════════════════════════
     // FFI Bridge (500-549)
     // ═══════════════════════════════════════════════════════════════════════
@@ -362,6 +369,7 @@ pub const PrimOp = enum(u16) {
             .writeMutVar => "writeMutVar",
             .@"error" => "error",
             .unreachable_ => "unreachable",
+            .seq => "seq",
             .ccall => "ccall",
             .intToDouble => "intToDouble",
             .doubleToInt => "doubleToInt",
@@ -539,6 +547,16 @@ test "PrimOp: fromString" {
     try testing.expectEqual(@as(?PrimOp, null), PrimOp.fromString("nonexistent"));
 }
 
+test "PrimOp: seq is a control primop (#954)" {
+    try testing.expectEqual(@as(u16, 402), @intFromEnum(PrimOp.seq));
+    try testing.expectEqual(PrimOp.seq, PrimOp.fromString("seq").?);
+    try testing.expectEqualStrings("seq", PrimOp.seq.name());
+    try testing.expectEqual(PrimOpCategory.control, PrimOp.seq.category());
+    const n = PrimOpRegistry.getName(.seq);
+    try testing.expectEqualStrings("seq", n.base);
+    try testing.expectEqual(@as(u64, 500 + 402), n.unique.value);
+}
+
 test "PrimOp: isBackendOnlyName recognises backend-only aliases (#534)" {
     // Names the LLVM PrimOpMapping handles directly but that have no
     // PrimOp enum variant. The desugarer must let these through so users
@@ -585,7 +603,7 @@ test "PrimOp: all ops have name mappings" {
         .gt_Int,       .ge_Int,       .eq_Char,    .eq_Double,
         .ne_Double,    .lt_Double,    .le_Double,  .gt_Double,
         .ge_Double,    .newMutVar,    .readMutVar, .writeMutVar,
-        .@"error",     .unreachable_, .ccall,      .intToDouble,
+        .@"error",     .unreachable_, .seq,        .ccall,      .intToDouble,
         .doubleToInt,  .charToInt,    .intToChar,  .str_cons,
         .str_head,     .str_tail,     .str_null,
     };

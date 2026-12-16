@@ -39,6 +39,7 @@ pub const Fn = struct {
     // Monad operators for do-notation desugaring (issue #464)
     pub const bind = name(">>=", 25);
     pub const then = name(">>", 26);
+    pub const seq = name("seq", 27);
 };
 
 pub const Type = struct {
