@@ -174,10 +174,11 @@
 | [#65](https://github.com/adinapoli/rusholme/issues/65) | Research and import simple test programs from GHC's testsuite | [#63](https://github.com/adinapoli/rusholme/issues/63) | :green_circle: |
 | [#415](https://github.com/adinapoli/rusholme/issues/415) | testing: add parse and GRIN output golden variants to test runner | [#63](https://github.com/adinapoli/rusholme/issues/63) | :green_circle: |
 | [#460](https://github.com/adinapoli/rusholme/issues/460) | e2e runner: capture and assert stderr output | [#64](https://github.com/adinapoli/rusholme/issues/64) | :green_circle: |
-| [#462](https://github.com/adinapoli/rusholme/issues/462) | Add M2 Prelude reminder for enabling e2e tests | [#64](https://github.com/adinapoli/rusholme/issues/64) | :white_circle: |
+| [#462](https://github.com/adinapoli/rusholme/issues/462) | Add M2 Prelude reminder for enabling e2e tests | [#64](https://github.com/adinapoli/rusholme/issues/64) | :green_circle: |
 | [#956](https://github.com/adinapoli/rusholme/issues/956) | Bench suite reports phantom double-digit regressions from unrelated boot-library growth | [#109](https://github.com/adinapoli/rusholme/issues/109) | :white_circle: |
 | [#620](https://github.com/adinapoli/rusholme/issues/620) | Unit tests with JIT eval must disable show-wrapping to avoid IPC deadlock | — | :white_circle: |
 | [#932](https://github.com/adinapoli/rusholme/issues/932) | repl-tests run step prints "failed command" on a passing build and corrupts progress output | — | :white_circle: |
+| [#1005](https://github.com/adinapoli/rusholme/issues/1005) | testing: audit stale skip:/xfail: directives in golden and e2e properties files | — | :white_circle: |
 
 ### Epic [#106](https://github.com/adinapoli/rusholme/issues/106): Zero-Leak Compiler
 
@@ -264,6 +265,7 @@
 | [#737](https://github.com/adinapoli/rusholme/issues/737) | typechecker: remove dead LeftSection/RightSection/Negate arms after #736 | [#736](https://github.com/adinapoli/rusholme/issues/736) | :white_circle: |
 | [#823](https://github.com/adinapoli/rusholme/issues/823) | parser: accept T(..) and T(C1, C2) constructor lists in import specs | — | :yellow_circle: |
 | [#991](https://github.com/adinapoli/rusholme/issues/991) | frontend: validate import lists and parse class method sublists (C(m1,m2), invalid T(..), unexported names) | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
+| [#1002](https://github.com/adinapoli/rusholme/issues/1002) | parser: empty module body (`module M () where` with no declarations) fails to parse | — | :white_circle: |
 
 
 ### CLI
@@ -326,6 +328,7 @@
 | [#911](https://github.com/adinapoli/rusholme/issues/911) | Golden harness cannot typecheck expression-position numeric literals | — | :white_circle: |
 | [#912](https://github.com/adinapoli/rusholme/issues/912) | NoImplicitPrelude modules cannot use overloaded literals via custom fromInteger | [#140](https://github.com/adinapoli/rusholme/issues/140) | :white_circle: |
 | [#992](https://github.com/adinapoli/rusholme/issues/992) | frontend: resolve type/class names in signatures against import-filtered scope and diagnose out-of-scope names | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
+| [#1003](https://github.com/adinapoli/rusholme/issues/1003) | typechecker: local where/let PatBind type signatures are ignored | [#183](https://github.com/adinapoli/rusholme/issues/183) | :white_circle: |
 
 ### Epic [#5](https://github.com/adinapoli/rusholme/issues/5): Core IR (System F_C)
 
@@ -360,6 +363,7 @@
 | [#804](https://github.com/adinapoli/rusholme/issues/804) | core: always-inline Prelude primop wrappers | — | :white_circle: |
 | [#818](https://github.com/adinapoli/rusholme/issues/818) | simplify.zig: decision-tree style known-constructor case elimination | — | :white_circle: |
 | [#861](https://github.com/adinapoli/rusholme/issues/861) | Refutable let/where pattern bindings fall through on mismatch (error-in-let-RHS not linked) | — | :white_circle: |
+| [#1007](https://github.com/adinapoli/rusholme/issues/1007) | desugar: list-comprehension generator with inline type-annotated list literal panics (bestExprSpan unreachable) | — | :white_circle: |
 
 ### Epic [#6](https://github.com/adinapoli/rusholme/issues/6): GRIN IR and Core→GRIN Translation
 
@@ -397,7 +401,7 @@
 | [#342](https://github.com/adinapoli/rusholme/issues/342) | Shrink known.zig to PrimOp names only | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
 | [#343](https://github.com/adinapoli/rusholme/issues/343) | Implement heap operation PrimOps (MutVar) | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
 | [#344](https://github.com/adinapoli/rusholme/issues/344) | Implement FFI bridge (ccall PrimOp) | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
-| [#387](https://github.com/adinapoli/rusholme/issues/387) | Implement proper write() for runtime IO primitives | [#330](https://github.com/adinapoli/rusholme/issues/330) | :white_circle: |
+| [#387](https://github.com/adinapoli/rusholme/issues/387) | Implement proper write() for runtime IO primitives | [#330](https://github.com/adinapoli/rusholme/issues/330) | :green_circle: |
 | [#542](https://github.com/adinapoli/rusholme/issues/542) | Add missing RTS implementations for neg_Int, abs_Int, quot_Int, rem_Int | [#330](https://github.com/adinapoli/rusholme/issues/330) | :green_circle: |
 | [#768](https://github.com/adinapoli/rusholme/issues/768) | ccall: dispatch RTS symbols on the interpreter/JIT path | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
 | [#996](https://github.com/adinapoli/rusholme/issues/996) | backend: clean up legacy div#/mod#/quot#/rem# primop aliases and stale #534 comment | [#976](https://github.com/adinapoli/rusholme/issues/976) | :white_circle: |
@@ -478,7 +482,7 @@
 | [#926](https://github.com/adinapoli/rusholme/issues/926) | Expose the Functor/Applicative/Monad hierarchy — `>>=` not in scope, `do` only works for IO (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889), [#934](https://github.com/adinapoli/rusholme/issues/934) | :green_circle: |
 | [#938](https://github.com/adinapoli/rusholme/issues/938) | Nested do-blocks of different monads share one monad metavariable (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :green_circle: |
 | [#939](https://github.com/adinapoli/rusholme/issues/939) | IO action values are memoised — running the same action twice performs its effect once (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :green_circle: |
-| [#940](https://github.com/adinapoli/rusholme/issues/940) | `pure` through a dictionary parameter drops its argument (higher-kinded class from another module) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :yellow_circle: |
+| [#940](https://github.com/adinapoli/rusholme/issues/940) | `pure` through a dictionary parameter drops its argument (higher-kinded class from another module) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#926](https://github.com/adinapoli/rusholme/issues/926) | :green_circle: |
 | [#941](https://github.com/adinapoli/rusholme/issues/941) | do-notation at IO bypasses `instance Monad IO` in favour of structural GRIN sequencing (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
 | [#943](https://github.com/adinapoli/rusholme/issues/943) | Do-block tail action values are never performed (`main = do { act }` runs nothing) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :green_circle: |
 | [#944](https://github.com/adinapoli/rusholme/issues/944) | Action values returned from functions are consumed by the return-site force (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
@@ -496,7 +500,7 @@
 | [#958](https://github.com/adinapoli/rusholme/issues/958) | parser: a tuple whose first component is an infix application fails to parse (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#962](https://github.com/adinapoli/rusholme/issues/962) | Instances are identified by line/column only, so instances in different modules collide (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889) | :green_circle: |
 | [#961](https://github.com/adinapoli/rusholme/issues/961) | Parse errors are discarded by the multi-module parse phase, surfacing as misleading downstream errors | — | :green_circle: |
-| [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :white_circle: |
+| [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :yellow_circle: |
 | [#973](https://github.com/adinapoli/rusholme/issues/973) | REPL boot set omits Data.Char: a `Data.List → Data.Char` import silently drops the whole module (`++` unknown) (found while implementing [#970](https://github.com/adinapoli/rusholme/issues/970)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :green_circle: |
 | [#767](https://github.com/adinapoli/rusholme/issues/767) | ccall: derive C signatures from declared Haskell types (drop RTS symbol allowlist) | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
 | [#787](https://github.com/adinapoli/rusholme/issues/787) | rts: growable shadow-stack buffer (replace fixed 8 MB cap) | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
@@ -511,8 +515,10 @@
 | [#817](https://github.com/adinapoli/rusholme/issues/817) | Generalise return-value unboxing: CPR-only workers, Bool/enum results, product CPR | — | :white_circle: |
 | [#840](https://github.com/adinapoli/rusholme/issues/840) | Cache-only codegen blocked by tag-registry / __rhc_force coverage of cached modules | [#815](https://github.com/adinapoli/rusholme/issues/815) | :white_circle: |
 | [#908](https://github.com/adinapoli/rusholme/issues/908) | REPL incremental codegen cannot dispatch Lam-bodied dictionary methods for boot-defined dictionaries | — | :white_circle: |
-| [#976](https://github.com/adinapoli/rusholme/issues/976) | backend: division by zero is unchecked on native (garbage / SIGFPE / SIGSEGV instead of an error) | — | :yellow_circle: |
+| [#976](https://github.com/adinapoli/rusholme/issues/976) | backend: division by zero is unchecked on native (garbage / SIGFPE / SIGSEGV instead of an error) | — | :green_circle: |
 | [#994](https://github.com/adinapoli/rusholme/issues/994) | backend: primop dispatch matches by Name.base — user bindings with a primop base name can be shadowed | — | :white_circle: |
+| [#1004](https://github.com/adinapoli/rusholme/issues/1004) | codegen: where-bound function over-applying a function-valued argument prints heap pointer | [#664](https://github.com/adinapoli/rusholme/issues/664) | :white_circle: |
+| [#1008](https://github.com/adinapoli/rusholme/issues/1008) | backend: prune force/apply dispatch tags by reachability and outline __rhc_apply bodies | [#964](https://github.com/adinapoli/rusholme/issues/964) | :white_circle: |
 
 ### Epic [#515](https://github.com/adinapoli/rusholme/issues/515): Support Laziness (Call-by-Need Evaluation)
 
