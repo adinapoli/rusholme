@@ -4044,7 +4044,14 @@ pub const GrinTranslator = struct {
             }
         }
 
-        // ── 5. Create phi node in merge block ──────────────────────────────
+        // ── 5. Terminate the non-exhaustive fallback block ───────────────
+        // Every basic block needs a terminator even when all alternatives
+        // abort (phi_values empty): an unterminated block is invalid IR and
+        // crashes the LLVM mid-level optimiser on -O1/-O2 (#954).
+        llvm.positionBuilderAtEnd(self.builder, unreachable_bb);
+        _ = c.LLVMBuildUnreachable(self.builder);
+
+        // ── 6. Create phi node in merge block ──────────────────────────────
         llvm.positionBuilderAtEnd(self.builder, merge_bb);
 
         if (phi_values.items.len == 0) return null;
@@ -4058,10 +4065,6 @@ pub const GrinTranslator = struct {
             @ptrCast(phi_blocks.items.ptr),
             @intCast(phi_values.items.len),
         );
-
-        // ── 6. Emit unreachable in default block (for non-exhaustive matches) ──
-        llvm.positionBuilderAtEnd(self.builder, unreachable_bb);
-        _ = c.LLVMBuildUnreachable(self.builder);
 
         // Reposition at merge for continuation
         llvm.positionBuilderAtEnd(self.builder, merge_bb);

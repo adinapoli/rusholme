@@ -105,18 +105,11 @@ replicate n x = case n <= 0 of
 reverse :: [a] -> [a]
 reverse = foldl (flip (:)) []
 
--- | A left fold that is meant to force the accumulator at each step.
---
--- The result is the same as `foldl`; only the space behaviour differs, and
--- that part is not yet real — forcing needs `seq` (or honoured bang
--- patterns), neither of which the compiler has.  The name is provided so
--- that idiomatic code compiles; see the tracking issue for the strict
--- version.
---
--- tracked in: https://github.com/adinapoli/rusholme/issues/954
+-- | A strict left fold: forces each intermediate accumulator to WHNF
+-- with `seq` before continuing, so it does not build a thunk chain.
 foldl' :: (b -> a -> b) -> b -> [a] -> b
 foldl' f z []     = z
-foldl' f z (x:xs) = foldl' f (f z x) xs
+foldl' f z (x:xs) = case f z x of z' -> seq z' (foldl' f z' xs)
 
 -- | The largest element of a non-empty list.
 --

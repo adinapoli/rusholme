@@ -270,6 +270,7 @@ pub const CompileEnv = struct {
                     .unique = .{ .value = ev.unique },
                 };
                 try env.scope.bind(ev.name, name);
+                try env.markImportedName(name);
             }
             // Seed data constructors from each exported data declaration.
             for (iface.data_decls) |dd| {
@@ -286,6 +287,7 @@ pub const CompileEnv = struct {
                         .unique = .{ .value = con.unique },
                     };
                     try env.scope.bind(con.name, con_name);
+                    try env.markImportedName(con_name);
                 }
             }
         }
@@ -465,6 +467,7 @@ pub const CompileEnv = struct {
                 .unique = .{ .value = ev.unique },
             };
             try env.bindImportedValue(ev.name, name);
+            try env.markImportedName(name);
         }
         for (iface.data_decls) |dd| {
             if (filter.allowsType(dd.name)) {
@@ -481,6 +484,7 @@ pub const CompileEnv = struct {
                     .unique = .{ .value = con.unique },
                 };
                 try env.bindImportedConstructor(con.name, con_name);
+                try env.markImportedName(con_name);
             }
         }
         // Seed class method names so that derived instance bindings resolve
@@ -503,6 +507,7 @@ pub const CompileEnv = struct {
                     .unique = .{ .value = m.name.unique },
                 };
                 try env.bindImportedValue(m.name.base, method_name);
+                try env.markImportedName(method_name);
             }
         }
     }

@@ -110,3 +110,23 @@ test "prelude: p023_gcd_zero_zero" {
 test "prelude: p024_div_mod_signs" {
     try testPrelude(std.testing.allocator, "p024_div_mod_signs");
 }
+
+test "prelude: p025_seq" {
+    try testPrelude(std.testing.allocator, "p025_seq");
+}
+
+test "prelude: p026_seq_forces" {
+    try testPrelude(std.testing.allocator, "p026_seq_forces");
+}
+
+test "prelude: p027_foldl_strict" {
+    try testPrelude(std.testing.allocator, "p027_foldl_strict");
+}
+
+test "prelude: p028_seq_semantics" {
+    try testPrelude(std.testing.allocator, "p028_seq_semantics");
+}
+
+test "prelude: p029_foldl_strict_initial" {
+    try testPrelude(std.testing.allocator, "p029_foldl_strict_initial");
+}

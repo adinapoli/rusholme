@@ -51,6 +51,7 @@ pub const SpecialiseEnv = specialise_mod.SpecialiseEnv;
 const translate_mod = @import("../grin/translate.zig");
 const grin_ast = @import("../grin/ast.zig");
 const core_ast = @import("../core/ast.zig");
+const core_seq = @import("../core/seq.zig");
 
 const class_env_mod = @import("../typechecker/class_env.zig");
 const ClassEnv = class_env_mod.ClassEnv;
@@ -243,12 +244,20 @@ pub const Pipeline = struct {
     /// `next_grin_name_counter` in `cmdBuild`.
     grin_name_counter: u64 = 0,
 
+    /// Canonical `seq` identities accumulated across boot modules and prior
+    /// REPL inputs (#954), so GRIN translation recognises the real `seq`.
+    seq_identity: core_seq.Identity = .{},
+
     /// Create a new pipeline.
     pub fn init(allocator: Allocator, io: std.Io) Pipeline {
         return .{
             .allocator = allocator,
             .io = io,
         };
+    }
+
+    pub fn deinit(self: *Pipeline) void {
+        self.seq_identity.deinit(self.allocator);
     }
 
     /// Copy a diagnostic's message allocation into a new diagnostics list.
@@ -413,6 +422,12 @@ pub const Pipeline = struct {
             break :blk specialised;
         };
 
+        // Accumulate canonical `seq` identities before translation (#954).
+        self.seq_identity.collectInto(alloc, &.{post_spec_program}) catch {
+            module_types.deinit(alloc);
+            return CompileError.OutOfMemory;
+        };
+
         // ── Lambda lift ────────────────────────────────────────────
         // Thread the unique IDs of all previously-known bindings (Prelude
         // and earlier REPL inputs) into the lifter as its external scope.
@@ -447,7 +462,7 @@ pub const Pipeline = struct {
         }
 
         // ── Translate to GRIN ──────────────────────────────────────
-        const grin_result = translate_mod.translateProgram(alloc, lift_result.program, external_arities, external_con_map, null, null, self.grin_name_counter) catch {
+        const grin_result = translate_mod.translateProgramWithSeqIdentity(alloc, lift_result.program, external_arities, external_con_map, null, null, self.grin_name_counter, &self.seq_identity) catch {
             module_types.deinit(alloc);
             return CompileError.OutOfMemory;
         };

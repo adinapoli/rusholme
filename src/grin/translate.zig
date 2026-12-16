@@ -19,6 +19,7 @@
 const std = @import("std");
 const core = @import("../core/ast.zig");
 const demand = @import("../core/demand.zig");
+const core_seq = @import("../core/seq.zig");
 const grin = @import("ast.zig");
 const PrimOp = @import("primop.zig").PrimOp;
 const FieldType = grin.FieldType;
@@ -123,6 +124,9 @@ const TranslateCtx = struct {
     // (let-to-case) instead of an F-thunk store. Null when no analysis
     // ran — every let RHS is suspended as before.
     strict_lets: ?*const demand.LetSet = null,
+    // Canonical `seq` identities (#954), resolved from Core (never source
+    // base names). Set by translateProgramWithSeqIdentity.
+    seq_identity: ?*const core_seq.Identity = null,
 
     pub fn init(alloc: std.mem.Allocator) TranslateCtx {
         return .{
@@ -229,6 +233,21 @@ const TranslateCtx = struct {
     fn getFunctionArity(self: TranslateCtx, name: GrinName) ?u32 {
         return self.arity_map.get(name.unique.value);
     }
+
+    /// Is `name` the canonical wired-in `seq` (raw primop or its wrapper)?
+    fn isSeqName(self: *const TranslateCtx, name: GrinName) bool {
+        const identity = self.seq_identity orelse return false;
+        return identity.contains(name.unique.value);
+    }
+
+    /// Does `name` denote a compiler PrimOp application? `seq` is only a
+    /// primop for its canonical identity — a user function or Prelude
+    /// wrapper named `seq` is an ordinary function (#954).
+    fn isPrimOpAppName(self: *const TranslateCtx, name: GrinName) bool {
+        if (std.mem.eql(u8, name.base, "seq")) return self.isSeqName(name);
+        return PrimOp.fromString(name.base) != null or
+            PrimOp.fromPreludeName(name.base) != null;
+    }
 };
 
 /// GRIN-level stub that *performs* a first-class IO action (#926).
@@ -291,6 +310,7 @@ fn buildArityMap(
     alloc: std.mem.Allocator,
     core_prog: CoreProgram,
     external_arities: ?*const std.AutoHashMapUnmanaged(u64, u32),
+    seq_identity: *const core_seq.Identity,
 ) !std.AutoHashMapUnmanaged(u64, u32) {
     var arity_map = std.AutoHashMapUnmanaged(u64, u32){};
     errdefer arity_map.deinit(alloc);
@@ -336,7 +356,7 @@ fn buildArityMap(
                 const uid = pair.binder.name.unique.value;
                 const current_arity = arity_map.get(uid) orelse continue;
                 if (current_arity > 0) continue;
-                const rhs_arity = resolveEtaArity(pair.rhs, &arity_map);
+                const rhs_arity = resolveEtaArity(pair.rhs, &arity_map, seq_identity);
                 if (rhs_arity > 0) {
                     try arity_map.put(alloc, uid, rhs_arity);
                 }
@@ -346,7 +366,7 @@ fn buildArityMap(
                     const uid = pair.binder.name.unique.value;
                     const current_arity = arity_map.get(uid) orelse continue;
                     if (current_arity > 0) continue;
-                    const rhs_arity = resolveEtaArity(pair.rhs, &arity_map);
+                    const rhs_arity = resolveEtaArity(pair.rhs, &arity_map, seq_identity);
                     if (rhs_arity > 0) {
                         try arity_map.put(alloc, uid, rhs_arity);
                     }
@@ -363,6 +383,7 @@ fn buildArityMap(
 fn resolveEtaArity(
     expr: *const CoreExpr,
     arity_map: *const std.AutoHashMapUnmanaged(u64, u32),
+    seq_identity: *const core_seq.Identity,
 ) u32 {
     // Strip leading lambdas — if the user wrote `f = \x -> g x`, the outer
     // `countLambdaArity` already found 1; we only enter here with arity 0,
@@ -370,11 +391,19 @@ fn resolveEtaArity(
     // future.  For now, only handle bare Var.
     switch (expr.*) {
         .Var => |v| {
-            // Check arity_map first (other user definitions).
-            if (arity_map.get(v.name.unique.value)) |a| {
-                if (a > 0) return a;
-            }
-            // Check primop table by base name.
+            const unique = v.name.unique.value;
+            // Canonical seq (including boot-less Known.Fn.seq fallback and
+            // raw primop) is binary regardless of whether its definition is
+            // present in this module (#954).
+            if (seq_identity.contains(unique)) return 2;
+            // A defined/external binding keeps its own arity — even 0 for a
+            // user-defined CAF named `seq` — and must never fall back to the
+            // primop table by base name.
+            if (arity_map.get(unique)) |a| return a;
+            // A bare `seq` that is not canonical (e.g. an undefined/imported
+            // user function without arity metadata) is not the primop.
+            if (std.mem.eql(u8, v.name.base, "seq")) return 0;
+            // Check primop table by base name for raw PrimOp heads.
             return primopArity(v.name.base);
         },
         else => return 0,
@@ -415,6 +444,8 @@ fn primopArity(name_str: []const u8) u32 {
         .@"error" => 1,
         // unreachable: 0 args
         .unreachable_ => 0,
+        // seq: force first argument, return second (a -> b -> b)
+        .seq => 2,
         // Heap ops
         .newMutVar, .readMutVar => 1,
         .writeMutVar => 2,
@@ -557,6 +588,8 @@ fn countLambdaArity(expr: *const CoreExpr) !u32 {
     return arity;
 }
 
+pub const TranslateResult = struct { program: GrinProgram, next_name_counter: u64 };
+
 /// Translate a Core program to a GRIN program.
 pub fn translateProgram(
     alloc: std.mem.Allocator,
@@ -566,12 +599,46 @@ pub fn translateProgram(
     strict_params: ?*const demand.StrictnessMap,
     strict_lets: ?*const demand.LetSet,
     initial_name_counter: u64,
-) !struct { program: GrinProgram, next_name_counter: u64 } {
+) !TranslateResult {
+    return translateProgramWithSeqIdentity(
+        alloc,
+        core_prog,
+        external_arities,
+        external_con_map,
+        strict_params,
+        strict_lets,
+        initial_name_counter,
+        null,
+    );
+}
+
+/// Like `translateProgram`, with an optional whole-program canonical `seq`
+/// identity set (#954). When omitted, the identity is discovered from
+/// `core_prog` alone plus the wired-in Known.Fn.seq / raw primop uniques.
+pub fn translateProgramWithSeqIdentity(
+    alloc: std.mem.Allocator,
+    core_prog: CoreProgram,
+    external_arities: ?*const std.AutoHashMapUnmanaged(u64, u32),
+    external_con_map: ?*const std.AutoHashMapUnmanaged(u64, u32),
+    strict_params: ?*const demand.StrictnessMap,
+    strict_lets: ?*const demand.LetSet,
+    initial_name_counter: u64,
+    seq_identity: ?*const core_seq.Identity,
+) !TranslateResult {
+    var local_seq_identity = core_seq.Identity{};
+    defer local_seq_identity.deinit(alloc);
+    const seq_id: *const core_seq.Identity = blk: {
+        if (seq_identity) |ext| break :blk ext;
+        const progs = [_]CoreProgram{core_prog};
+        try local_seq_identity.collectInto(alloc, &progs);
+        break :blk &local_seq_identity;
+    };
+
     // Build the arity map for partial/over-application handling.
     // Pass externals so that `resolveEtaArity` can chase eta-alias
     // chains across module boundaries — e.g. Prelude's `error =
     // primError` needs `primError`'s arity from RHC.Prim.
-    var arity_map = try buildArityMap(alloc, core_prog, external_arities);
+    var arity_map = try buildArityMap(alloc, core_prog, external_arities, seq_id);
     defer arity_map.deinit(alloc);
 
     // Build the constructor map from data declarations.
@@ -587,6 +654,7 @@ pub fn translateProgram(
     defer ctx.deinit();
     ctx.strict_params = strict_params;
     ctx.strict_lets = strict_lets;
+    ctx.seq_identity = seq_id;
 
     // Copy the arity map into the context.
     var iter = arity_map.iterator();
@@ -964,6 +1032,91 @@ fn exprToVal(expr: *const GrinExpr) !GrinVal {
     };
 }
 
+/// Lower an unsaturated canonical `seq x` to a closure
+/// `\y -> case x of _ -> y` whose captured x is suspended lazily (#954).
+/// Uses a shared lifted helper function with a P(1) partial-application
+/// node, mirroring the ordinary partial-application machinery.
+fn translateSeqPartial(
+    ctx: *TranslateCtx,
+    first_core: *const CoreExpr,
+) anyerror!*GrinExpr {
+    const first_expr = try translateExpr(ctx, first_core);
+
+    // Capture x lazily: a bare variable/literal is already a value, while
+    // any computation is suspended as an F-tagged thunk so partial `seq`
+    // does not force x until the closure is applied.
+    var stored_x: GrinVal = undefined;
+    var thunk_lhs: ?*GrinExpr = null;
+    var thunk_var: ?GrinName = null;
+    switch (first_expr.*) {
+        .Return => |val| stored_x = val,
+        else => {
+            const store_expr = try liftExprToThunkStore(ctx, first_expr);
+            const x_var = try ctx.freshName("seq_arg");
+            stored_x = .{ .Var = x_var };
+            thunk_lhs = store_expr;
+            thunk_var = x_var;
+        },
+    }
+
+    // Helper: _seq_partial x y = case x of _ -> pure y
+    const helper_name = try ctx.freshName("_seq_partial");
+    const x_param = try ctx.freshName("x");
+    const y_param = try ctx.freshName("y");
+
+    const params = try ctx.alloc.alloc(GrinName, 2);
+    params[0] = x_param;
+    params[1] = y_param;
+
+    const ret_y = try ctx.alloc.create(GrinExpr);
+    ret_y.* = .{ .Return = .{ .Var = y_param } };
+    const alts = try ctx.alloc.alloc(GrinAlt, 1);
+    alts[0] = .{
+        .pat = .{ .DefaultPat = {} },
+        .body = ret_y,
+    };
+    const body = try ctx.alloc.create(GrinExpr);
+    body.* = .{ .Case = .{
+        .scrutinee = .{ .Var = x_param },
+        .alts = alts,
+    } };
+    try ctx.lifted_defs.append(ctx.alloc, GrinDef{
+        .name = helper_name,
+        .params = params,
+        .body = body,
+    });
+    try ctx.arity_map.put(ctx.alloc, helper_name.unique.value, 2);
+
+    const fields = try ctx.alloc.alloc(GrinVal, 1);
+    fields[0] = stored_x;
+    const store_partial = try ctx.alloc.create(GrinExpr);
+    store_partial.* = .{ .Store = .{ .ConstTagNode = .{
+        .tag = partialTag(helper_name.base, helper_name.unique.value, 1),
+        .fields = fields,
+    } } };
+
+    const ptr_var = try ctx.freshName("seq_partial_val");
+    const return_ptr = try ctx.alloc.create(GrinExpr);
+    return_ptr.* = .{ .Return = .{ .Var = ptr_var } };
+    const bind_partial = try ctx.alloc.create(GrinExpr);
+    bind_partial.* = .{ .Bind = .{
+        .lhs = store_partial,
+        .pat = .{ .Var = ptr_var },
+        .rhs = return_ptr,
+    } };
+
+    if (thunk_lhs) |lhs| {
+        const bind_x = try ctx.alloc.create(GrinExpr);
+        bind_x.* = .{ .Bind = .{
+            .lhs = lhs,
+            .pat = .{ .Var = thunk_var.? },
+            .rhs = bind_partial,
+        } };
+        return bind_x;
+    }
+    return bind_partial;
+}
+
 /// Translate a function application.
 fn translateApp(ctx: *TranslateCtx, app_expr: *const CoreExpr) anyerror!*GrinExpr {
     // Verify this is an App expression
@@ -1129,6 +1282,94 @@ fn translateApp(ctx: *TranslateCtx, app_expr: *const CoreExpr) anyerror!*GrinExp
                     .rhs = cont_bind,
                 } };
                 return bind_expr;
+            }
+        },
+        else => {},
+    }
+
+    // ── Canonical `seq` ─────────────────────────────────────────────────
+    //
+    // `seq x y` forces x to WHNF before returning y.  Lower it structurally
+    // to GRIN's forcing Case:
+    //
+    //   seq x y  →  case x of _ -> y
+    //
+    // Recognition is by canonical Core unique (see core/seq.zig), never by
+    // the source name, so user-defined/local functions called `seq` take
+    // the ordinary application path (#954).  The second operand stays
+    // inside the Case alternative, which preserves evaluation order and
+    // laziness; extra arguments are applied to the returned function inside
+    // the alternative (`seq x f y` → `case x of _ -> f y`).  Partial
+    // applications (`seq x`) become a P-tag closure over a lifted helper
+    // `\y -> case x of _ -> y` with x captured lazily.
+    switch (fn_expr.*) {
+        .Var => |v| {
+            if (ctx.isSeqName(v.name) and args.items.len >= 1) {
+                const n = args.items.len;
+                const first_core = args.items[n - 1];
+
+                // Unsaturated `seq x`: build a closure that forces x only
+                // when applied to the missing second argument.
+                if (n == 1) {
+                    return try translateSeqPartial(ctx, first_core);
+                }
+
+                // Saturated or over-applied: evaluate the part after `seq`
+                // in the Case alternative. For over-application `seq x f y1
+                // … yn`, that part is the Core application `f y1 … yn`.
+                const second_core = args.items[n - 2];
+                var tail_expr: *const CoreExpr = second_core;
+                if (n > 2) {
+                    var idx = n - 2;
+                    while (idx > 0) {
+                        idx -= 1;
+                        const applied = try ctx.alloc.create(CoreExpr);
+                        applied.* = .{ .App = .{
+                            .fn_expr = tail_expr,
+                            .arg = args.items[idx],
+                            .span = app_expr.App.span,
+                        } };
+                        tail_expr = applied;
+                    }
+                }
+
+                const first_arg = try translateExpr(ctx, first_core);
+                const second_arg = try translateExpr(ctx, tail_expr);
+
+                var scrutinee: GrinVal = undefined;
+                var bind_lhs: ?*GrinExpr = null;
+                var bind_name: ?GrinName = null;
+                switch (first_arg.*) {
+                    .Return => |val| scrutinee = val,
+                    else => {
+                        const scrut_var = try ctx.freshName("seq_scrut");
+                        scrutinee = .{ .Var = scrut_var };
+                        bind_lhs = first_arg;
+                        bind_name = scrut_var;
+                    },
+                }
+
+                const alts = try ctx.alloc.alloc(GrinAlt, 1);
+                alts[0] = .{
+                    .pat = .{ .DefaultPat = {} },
+                    .body = second_arg,
+                };
+                const case_expr = try ctx.alloc.create(GrinExpr);
+                case_expr.* = .{ .Case = .{
+                    .scrutinee = scrutinee,
+                    .alts = alts,
+                } };
+
+                if (bind_lhs) |lhs| {
+                    const bind_expr = try ctx.alloc.create(GrinExpr);
+                    bind_expr.* = .{ .Bind = .{
+                        .lhs = lhs,
+                        .pat = .{ .Var = bind_name.? },
+                        .rhs = case_expr,
+                    } };
+                    return bind_expr;
+                }
+                return case_expr;
             }
         },
         else => {},
@@ -1459,7 +1700,10 @@ fn wrapWithPendingBinds(
 ///   f arg                        f arg
 ///
 /// For primops and prelude functions, arguments remain eager since the evaluator
-/// expects fully evaluated values. Higher-order applications (where the function
+/// expects fully evaluated values. `seq` is the exception: saturated `seq`
+/// is lowered structurally to a forcing Case in `translateApp` before this
+/// helper runs, so its second argument never reaches this path as an eager
+/// primop argument. Higher-order applications (where the function
 /// is a parameter variable) also remain eager since F-tag dispatch requires a
 /// statically known function name in the function table.
 fn wrapWithLazyBindsForFunc(
@@ -1472,7 +1716,7 @@ fn wrapWithLazyBindsForFunc(
     // Check if the inner expression is a primop application.
     // If so, keep all arguments eager since primops expect evaluated values.
     const is_primop_app = switch (inner.*) {
-        .App => |app| PrimOp.fromString(app.name.base) != null or PrimOp.fromPreludeName(app.name.base) != null,
+        .App => |app| ctx.isPrimOpAppName(app.name),
         else => false,
     };
 
@@ -1521,33 +1765,34 @@ fn wrapWithLazyBindsForFunc(
                 // cannot be thunked because F-tag dispatch requires a
                 // statically known function name in the function table.
                 //
-                // Primop applications (e.g. charToInt, intToChar) must
-                // remain eager — they compile to inline instructions, not
-                // heap-allocated thunks.
-                const is_primop = PrimOp.fromString(app.name.base) != null or
-                    PrimOp.fromPreludeName(app.name.base) != null;
-                if (!is_primop) {
-                    if (ctx.getFunctionArity(app.name)) |arity| {
-                        if (app.args.len == arity and arity > 0) {
-                            // Fully-saturated application with arguments:
-                            // store as lazy thunk (F-tag node).
-                            //
-                            // Zero-arity calls (e.g. dictionary bindings like
-                            // dict$ShowIt$A) are NOT wrapped as thunks because
-                            // the callee immediately scrutinizes the result via
-                            // Case and does not force F-tagged nodes. Eagerly
-                            // evaluating them avoids a force/eval round-trip.
-                            const ftag = GrinTag{ .tag_type = .{ .Fun = {} }, .name = app.name };
-                            const store_expr = try ctx.alloc.create(GrinExpr);
-                            // Copy the arguments into a new allocation for the heap node
-                            const stored_node = try ctx.alloc.alloc(GrinVal, app.args.len);
-                            @memcpy(stored_node, app.args);
-                            store_expr.* = .{ .Store = .{ .ConstTagNode = .{
-                                .tag = ftag,
-                                .fields = stored_node,
-                            } } };
-                            break :b store_expr;
-                        }
+                // A known top-level function application can be suspended
+                // as an F-tag thunk.  Raw primop applications have no
+                // entry in arity_map (their head is not a binder) so they
+                // still fall through to the eager branch below.  Checking
+                // the resolved binder before the base-name primop table
+                // also keeps wrapper functions like GHC.Base's `error`
+                // lazy in non-strict argument positions (#954: the second
+                // operand of `seq` must not be forced before the first).
+                if (ctx.getFunctionArity(app.name)) |arity| {
+                    if (app.args.len == arity and arity > 0) {
+                        // Fully-saturated application with arguments:
+                        // store as lazy thunk (F-tag node).
+                        //
+                        // Zero-arity calls (e.g. dictionary bindings like
+                        // dict$ShowIt$A) are NOT wrapped as thunks because
+                        // the callee immediately scrutinizes the result via
+                        // Case and does not force F-tagged nodes. Eagerly
+                        // evaluating them avoids a force/eval round-trip.
+                        const ftag = GrinTag{ .tag_type = .{ .Fun = {} }, .name = app.name };
+                        const store_expr = try ctx.alloc.create(GrinExpr);
+                        // Copy the arguments into a new allocation for the heap node
+                        const stored_node = try ctx.alloc.alloc(GrinVal, app.args.len);
+                        @memcpy(stored_node, app.args);
+                        store_expr.* = .{ .Store = .{ .ConstTagNode = .{
+                            .tag = ftag,
+                            .fields = stored_node,
+                        } } };
+                        break :b store_expr;
                     }
                 }
                 // Higher-order application (function is a parameter variable):
@@ -2646,7 +2891,6 @@ test "translateProgram: literal value" {
     }
 }
 
-
 test "buildArityMap: correctly counts lambda parameters" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2685,7 +2929,9 @@ test "buildArityMap: correctly counts lambda parameters" {
         .binds = &.{.{ .NonRec = bind_pair }},
     };
 
-    var arity_map = try buildArityMap(alloc, core_prog, null);
+    var seq_identity = core_seq.Identity{};
+    defer seq_identity.deinit(alloc);
+    var arity_map = try buildArityMap(alloc, core_prog, null, &seq_identity);
     defer arity_map.deinit(alloc);
 
     // id should have arity 1
@@ -3526,6 +3772,278 @@ fn collectUpdatePtrs(expr: *const GrinExpr, out: *std.ArrayListUnmanaged(GrinNam
     }
 }
 
+test "primopArity: seq is binary (#954)" {
+    try testing.expectEqual(@as(u32, 2), primopArity("seq"));
+}
+
+test "translateProgram: saturated seq lowers to a forcing Case (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const x_id = core.Id{
+        .name = grin.Name{ .base = "x", .unique = .{ .value = 1 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const y_id = core.Id{
+        .name = grin.Name{ .base = "y", .unique = .{ .value = 2 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const seq_id = core.Id{
+        .name = grin.Name{ .base = "seq", .unique = .{ .value = 27 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const f_id = core.Id{
+        .name = grin.Name{ .base = "f", .unique = .{ .value = 4 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+
+    const x_var = try alloc.create(CoreExpr);
+    x_var.* = .{ .Var = x_id };
+    const y_var = try alloc.create(CoreExpr);
+    y_var.* = .{ .Var = y_id };
+    const seq_var = try alloc.create(CoreExpr);
+    seq_var.* = .{ .Var = seq_id };
+
+    const seq_x = try alloc.create(CoreExpr);
+    seq_x.* = .{ .App = .{ .fn_expr = seq_var, .arg = x_var, .span = undefined } };
+    const seq_x_y = try alloc.create(CoreExpr);
+    seq_x_y.* = .{ .App = .{ .fn_expr = seq_x, .arg = y_var, .span = undefined } };
+
+    const lam_y = try alloc.create(CoreExpr);
+    lam_y.* = .{ .Lam = .{ .binder = y_id, .body = seq_x_y, .span = undefined } };
+    const lam_x = try alloc.create(CoreExpr);
+    lam_x.* = .{ .Lam = .{ .binder = x_id, .body = lam_y, .span = undefined } };
+
+    const core_prog = CoreProgram{
+        .data_decls = &.{},
+        .binds = &.{.{ .NonRec = .{ .binder = f_id, .rhs = lam_x } }},
+    };
+
+    const result = try translateProgram(alloc, core_prog, null, null, null, null, 0);
+    const def = result.program.defs[0];
+    try testing.expectEqual(@as(usize, 2), def.params.len);
+
+    // f x y = case x of _ -> return y  (no App named `seq`)
+    switch (def.body.*) {
+        .Case => |case_expr| {
+            try testing.expectEqual(@as(usize, 1), case_expr.alts.len);
+            try testing.expect(case_expr.alts[0].pat == .DefaultPat);
+            switch (case_expr.scrutinee) {
+                .Var => |v| try testing.expectEqualStrings("x", v.base),
+                else => return error.TestUnexpectedResult,
+            }
+            switch (case_expr.alts[0].body.*) {
+                .Return => |v| switch (v) {
+                    .Var => |vname| try testing.expectEqualStrings("y", vname.base),
+                    else => return error.TestUnexpectedResult,
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "translateProgram: seq keeps its second argument inside the Case (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const x_id = core.Id{
+        .name = grin.Name{ .base = "x", .unique = .{ .value = 1 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const g_id = core.Id{
+        .name = grin.Name{ .base = "g", .unique = .{ .value = 2 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const y_id = core.Id{
+        .name = grin.Name{ .base = "y", .unique = .{ .value = 3 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const seq_id = core.Id{
+        .name = grin.Name{ .base = "seq", .unique = .{ .value = 27 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const f_id = core.Id{
+        .name = grin.Name{ .base = "f", .unique = .{ .value = 5 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+
+    const x_var = try alloc.create(CoreExpr);
+    x_var.* = .{ .Var = x_id };
+    const y_var = try alloc.create(CoreExpr);
+    y_var.* = .{ .Var = y_id };
+    const g_var = try alloc.create(CoreExpr);
+    g_var.* = .{ .Var = g_id };
+    const seq_var = try alloc.create(CoreExpr);
+    seq_var.* = .{ .Var = seq_id };
+
+    // g y — a complex expression kept unevaluated until the Case alt runs.
+    const g_y = try alloc.create(CoreExpr);
+    g_y.* = .{ .App = .{ .fn_expr = g_var, .arg = y_var, .span = undefined } };
+
+    const seq_x = try alloc.create(CoreExpr);
+    seq_x.* = .{ .App = .{ .fn_expr = seq_var, .arg = x_var, .span = undefined } };
+    const seq_x_gy = try alloc.create(CoreExpr);
+    seq_x_gy.* = .{ .App = .{ .fn_expr = seq_x, .arg = g_y, .span = undefined } };
+
+    const lam_y = try alloc.create(CoreExpr);
+    lam_y.* = .{ .Lam = .{ .binder = y_id, .body = seq_x_gy, .span = undefined } };
+    const lam_g = try alloc.create(CoreExpr);
+    lam_g.* = .{ .Lam = .{ .binder = g_id, .body = lam_y, .span = undefined } };
+    const lam_x = try alloc.create(CoreExpr);
+    lam_x.* = .{ .Lam = .{ .binder = x_id, .body = lam_g, .span = undefined } };
+
+    const core_prog = CoreProgram{
+        .data_decls = &.{},
+        .binds = &.{.{ .NonRec = .{ .binder = f_id, .rhs = lam_x } }},
+    };
+
+    const result = try translateProgram(alloc, core_prog, null, null, null, null, 0);
+    const def = result.program.defs[0];
+
+    // The def body must be the Case itself — `g y` is not bound before it.
+    switch (def.body.*) {
+        .Case => |case_expr| {
+            try testing.expectEqual(@as(usize, 1), case_expr.alts.len);
+            try testing.expect(case_expr.alts[0].pat == .DefaultPat);
+            switch (case_expr.scrutinee) {
+                .Var => |v| try testing.expectEqualStrings("x", v.base),
+                else => return error.TestUnexpectedResult,
+            }
+            switch (case_expr.alts[0].body.*) {
+                .App => |app| {
+                    try testing.expectEqualStrings("g", app.name.base);
+                    try testing.expectEqual(@as(usize, 1), app.args.len);
+                    switch (app.args[0]) {
+                        .Var => |v| try testing.expectEqualStrings("y", v.base),
+                        else => return error.TestUnexpectedResult,
+                    }
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "translateProgram: seq A-normalizes a complex first argument (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const g_id = core.Id{
+        .name = grin.Name{ .base = "g", .unique = .{ .value = 1 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const x_id = core.Id{
+        .name = grin.Name{ .base = "x", .unique = .{ .value = 2 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const y_id = core.Id{
+        .name = grin.Name{ .base = "y", .unique = .{ .value = 3 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const seq_id = core.Id{
+        .name = grin.Name{ .base = "seq", .unique = .{ .value = 27 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+    const f_id = core.Id{
+        .name = grin.Name{ .base = "f", .unique = .{ .value = 5 } },
+        .ty = undefined,
+        .span = undefined,
+    };
+
+    const g_var = try alloc.create(CoreExpr);
+    g_var.* = .{ .Var = g_id };
+    const x_var = try alloc.create(CoreExpr);
+    x_var.* = .{ .Var = x_id };
+    const y_var = try alloc.create(CoreExpr);
+    y_var.* = .{ .Var = y_id };
+    const seq_var = try alloc.create(CoreExpr);
+    seq_var.* = .{ .Var = seq_id };
+
+    const g_x = try alloc.create(CoreExpr);
+    g_x.* = .{ .App = .{ .fn_expr = g_var, .arg = x_var, .span = undefined } };
+    const seq_gx = try alloc.create(CoreExpr);
+    seq_gx.* = .{ .App = .{ .fn_expr = seq_var, .arg = g_x, .span = undefined } };
+    const seq_gx_y = try alloc.create(CoreExpr);
+    seq_gx_y.* = .{ .App = .{ .fn_expr = seq_gx, .arg = y_var, .span = undefined } };
+
+    const lam_y = try alloc.create(CoreExpr);
+    lam_y.* = .{ .Lam = .{ .binder = y_id, .body = seq_gx_y, .span = undefined } };
+    const lam_x = try alloc.create(CoreExpr);
+    lam_x.* = .{ .Lam = .{ .binder = x_id, .body = lam_y, .span = undefined } };
+    const lam_g = try alloc.create(CoreExpr);
+    lam_g.* = .{ .Lam = .{ .binder = g_id, .body = lam_x, .span = undefined } };
+
+    const core_prog = CoreProgram{
+        .data_decls = &.{},
+        .binds = &.{.{ .NonRec = .{ .binder = f_id, .rhs = lam_g } }},
+    };
+
+    const result = try translateProgram(alloc, core_prog, null, null, null, null, 0);
+    const def = result.program.defs[0];
+
+    // Complex first arg is bound first, then the Case scrutinises that var.
+    switch (def.body.*) {
+        .Bind => |bind| {
+            switch (bind.lhs.*) {
+                .App => |app| {
+                    try testing.expectEqualStrings("g", app.name.base);
+                    try testing.expectEqual(@as(usize, 1), app.args.len);
+                    switch (app.args[0]) {
+                        .Var => |v| try testing.expectEqualStrings("x", v.base),
+                        else => return error.TestUnexpectedResult,
+                    }
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            const scrut_name = switch (bind.pat) {
+                .Var => |v| blk: {
+                    try testing.expectEqualStrings("seq_scrut", v.base);
+                    break :blk v;
+                },
+                else => return error.TestUnexpectedResult,
+            };
+            switch (bind.rhs.*) {
+                .Case => |case_expr| {
+                    try testing.expectEqual(@as(usize, 1), case_expr.alts.len);
+                    try testing.expect(case_expr.alts[0].pat == .DefaultPat);
+                    switch (case_expr.scrutinee) {
+                        .Var => |v| try testing.expectEqual(scrut_name, v),
+                        else => return error.TestUnexpectedResult,
+                    }
+                    switch (case_expr.alts[0].body.*) {
+                        .Return => |v| switch (v) {
+                            .Var => |vname| try testing.expectEqualStrings("y", vname.base),
+                            else => return error.TestUnexpectedResult,
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "translateExpr: Rec backpatch chain follows dependency order (#753)" {
     // Regression test for #753: the backpatch chain used to run in source
     // order, so a binding listed before its dependencies read their Unit
@@ -3624,4 +4142,233 @@ test "recBackpatchOrder: cycle falls back to source order (#753)" {
     const order = try recBackpatchOrder(alloc, pairs[0..]);
     defer alloc.free(order);
     try testing.expectEqualSlices(usize, &.{ 0, 1 }, order);
+}
+
+fn seqTestId(base: []const u8, unique: u64) CoreId {
+    return .{
+        .name = grin.Name{ .base = base, .unique = .{ .value = unique } },
+        .ty = undefined,
+        .span = undefined,
+    };
+}
+
+fn seqTestVar(alloc: std.mem.Allocator, id: CoreId) !*CoreExpr {
+    const e = try alloc.create(CoreExpr);
+    e.* = .{ .Var = id };
+    return e;
+}
+
+fn seqTestLitInt(alloc: std.mem.Allocator, n: i64) !*CoreExpr {
+    const e = try alloc.create(CoreExpr);
+    e.* = .{ .Lit = .{ .val = .{ .Int = n }, .span = undefined } };
+    return e;
+}
+
+fn seqTestApp(alloc: std.mem.Allocator, f: *const CoreExpr, a: *const CoreExpr) !*CoreExpr {
+    const e = try alloc.create(CoreExpr);
+    e.* = .{ .App = .{ .fn_expr = f, .arg = a, .span = undefined } };
+    return e;
+}
+
+fn seqTestLam(alloc: std.mem.Allocator, binder: CoreId, body: *const CoreExpr) !*CoreExpr {
+    const e = try alloc.create(CoreExpr);
+    e.* = .{ .Lam = .{ .binder = binder, .body = body, .span = undefined } };
+    return e;
+}
+
+test "translateProgram: partial seq lowers to a lazy closure (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // p = seq (error "boom")
+    const seq_id = seqTestId("seq", known.Fn.seq.unique.value);
+    const err_id = seqTestId("error", 5);
+    const p_id = seqTestId("p", 300);
+
+    const boom = try alloc.create(CoreExpr);
+    boom.* = .{ .Lit = .{ .val = .{ .String = "boom" }, .span = undefined } };
+    const err_app = try seqTestApp(alloc, try seqTestVar(alloc, err_id), boom);
+    const partial = try seqTestApp(alloc, try seqTestVar(alloc, seq_id), err_app);
+
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = &.{.{ .NonRec = .{ .binder = p_id, .rhs = partial } }} }};
+    const result = try translateProgram(alloc, progs[0], null, null, null, null, 0);
+    var found_partial_tag = false;
+    for (result.program.defs) |def| {
+        if (!std.mem.eql(u8, def.name.base, "p")) continue;
+        // The complex error argument is suspended as an F-tag thunk, then
+        // captured in a P(1) closure; neither forces the error.
+        switch (def.body.*) {
+            .Bind => |outer| {
+                switch (outer.lhs.*) {
+                    .Store => |sv| switch (sv) {
+                        .ConstTagNode => |ctn| try testing.expect(ctn.tag.tag_type == .Fun),
+                        else => return error.TestUnexpectedResult,
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+                switch (outer.rhs.*) {
+                    .Bind => |inner| switch (inner.lhs.*) {
+                        .Store => |sv| switch (sv) {
+                            .ConstTagNode => |ctn| {
+                                try testing.expectEqual(@as(u32, 1), ctn.tag.tag_type.Partial);
+                                try testing.expectEqual(@as(usize, 1), ctn.fields.len);
+                                found_partial_tag = true;
+                            },
+                            else => return error.TestUnexpectedResult,
+                        },
+                        else => return error.TestUnexpectedResult,
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expect(found_partial_tag);
+
+    // The lifted helper forces x only when the closure is applied.
+    var found_helper_case = false;
+    for (result.program.defs) |def| {
+        if (!std.mem.startsWith(u8, def.name.base, "_seq_partial")) continue;
+        try testing.expectEqual(@as(usize, 2), def.params.len);
+        switch (def.body.*) {
+            .Case => |ce| {
+                try testing.expectEqual(@as(usize, 1), ce.alts.len);
+                try testing.expect(ce.alts[0].pat == .DefaultPat);
+                found_helper_case = true;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expect(found_helper_case);
+}
+
+test "translateProgram: over-applied seq applies extras inside the Case (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // f g y = seq 1 g y   (over-application of seq to a function g)
+    const seq_id = seqTestId("seq", known.Fn.seq.unique.value);
+    const g_id = seqTestId("g", 10);
+    const y_id = seqTestId("y", 11);
+    const f_id = seqTestId("f", 301);
+
+    const seq_1 = try seqTestApp(alloc, try seqTestVar(alloc, seq_id), try seqTestLitInt(alloc, 1));
+    const seq_1_g = try seqTestApp(alloc, seq_1, try seqTestVar(alloc, g_id));
+    const seq_1_g_y = try seqTestApp(alloc, seq_1_g, try seqTestVar(alloc, y_id));
+    const rhs = try seqTestLam(alloc, g_id, try seqTestLam(alloc, y_id, seq_1_g_y));
+
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = &.{.{ .NonRec = .{ .binder = f_id, .rhs = rhs } }} }};
+    const result = try translateProgram(alloc, progs[0], null, null, null, null, 0);
+    const def = result.program.defs[0];
+    try testing.expectEqual(@as(usize, 2), def.params.len);
+    switch (def.body.*) {
+        .Case => |ce| {
+            try testing.expectEqual(@as(usize, 1), ce.alts.len);
+            try testing.expect(ce.alts[0].pat == .DefaultPat);
+            switch (ce.alts[0].body.*) {
+                .App => |app_expr| {
+                    try testing.expectEqualStrings("g", app_expr.name.base);
+                    try testing.expectEqual(@as(usize, 1), app_expr.args.len);
+                    switch (app_expr.args[0]) {
+                        .Var => |v| try testing.expectEqual(y_id.name.unique.value, v.unique.value),
+                        else => return error.TestUnexpectedResult,
+                    }
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "translateProgram: user-defined seq parameter is an ordinary call (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // f seq = seq 1 2 — the parameter `seq` must not be lowered as primop.
+    const seq_param = seqTestId("seq", 4321);
+    const f_id = seqTestId("f", 302);
+
+    const seq_1 = try seqTestApp(alloc, try seqTestVar(alloc, seq_param), try seqTestLitInt(alloc, 1));
+    const seq_1_2 = try seqTestApp(alloc, seq_1, try seqTestLitInt(alloc, 2));
+    const rhs = try seqTestLam(alloc, seq_param, seq_1_2);
+
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = &.{.{ .NonRec = .{ .binder = f_id, .rhs = rhs } }} }};
+    const result = try translateProgram(alloc, progs[0], null, null, null, null, 0);
+    const def = result.program.defs[0];
+    try testing.expectEqual(@as(usize, 1), def.params.len);
+    switch (def.body.*) {
+        .App => |app_expr| {
+            try testing.expectEqual(seq_param.name.unique.value, app_expr.name.unique.value);
+            try testing.expectEqual(@as(usize, 2), app_expr.args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "translateProgram: foldl'-shaped accumulator forcing lowers seq to Case (#954)" {
+    // Structural regression for the Data.List.foldl' shape
+    // `case f z x of z' -> seq z' (step z' x)`.  p027 cannot distinguish
+    // strict vs lazy foldl' on its own because higher-order arguments are
+    // eager (#551); this test pins the GRIN Case that actually performs
+    // the accumulator force.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const step_id = seqTestId("step", 20);
+    const z_id = seqTestId("z", 21);
+    const x_id = seqTestId("x", 22);
+    const seq_id = seqTestId("seq", known.Fn.seq.unique.value);
+    const go_id = seqTestId("go", 303);
+
+    const step_z = try seqTestApp(alloc, try seqTestVar(alloc, step_id), try seqTestVar(alloc, z_id));
+    const step_z_x = try seqTestApp(alloc, step_z, try seqTestVar(alloc, x_id));
+
+    const seq_z_again = try seqTestApp(alloc, try seqTestVar(alloc, seq_id), try seqTestVar(alloc, z_id));
+    const seq_z_x = try seqTestApp(alloc, seq_z_again, try seqTestVar(alloc, x_id));
+
+    const alts = try alloc.alloc(core.Alt, 1);
+    alts[0] = .{
+        .con = .{ .Default = {} },
+        .binders = &.{},
+        .body = seq_z_x,
+    };
+    const tail_case = try alloc.create(CoreExpr);
+    tail_case.* = .{ .Case = .{
+        .scrutinee = step_z_x,
+        .binder = seqTestId("scrut", 23),
+        .ty = undefined,
+        .alts = alts,
+        .span = undefined,
+    } };
+    const rhs = try seqTestLam(alloc, step_id, try seqTestLam(alloc, z_id, try seqTestLam(alloc, x_id, tail_case)));
+
+    const progs = [_]CoreProgram{.{ .data_decls = &.{}, .binds = &.{.{ .NonRec = .{ .binder = go_id, .rhs = rhs } }} }};
+    const result = try translateProgram(alloc, progs[0], null, null, null, null, 0);
+    const def = result.program.defs[0];
+    try testing.expectEqual(@as(usize, 3), def.params.len);
+
+    // Body: scrut <- step z x; case scrut of _ -> case z of _ -> x
+    switch (def.body.*) {
+        .Bind => |bind| switch (bind.rhs.*) {
+            .Case => |outer_case| switch (outer_case.alts[0].body.*) {
+                .Case => |forcing_case| {
+                    try testing.expectEqual(@as(usize, 1), forcing_case.alts.len);
+                    try testing.expect(forcing_case.alts[0].pat == .DefaultPat);
+                    switch (forcing_case.scrutinee) {
+                        .Var => |v| try testing.expectEqual(z_id.name.unique.value, v.unique.value),
+                        else => return error.TestUnexpectedResult,
+                    }
+                },
+                else => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

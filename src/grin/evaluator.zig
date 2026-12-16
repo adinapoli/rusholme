@@ -840,9 +840,12 @@ pub const GrinEvaluator = struct {
             .Block => |inner| self.eval(inner),
 
             .App => |app| b: {
-                // Check if this is a direct PrimOp call (e.g., `putStrLn_`)
+                // Check if this is a direct PrimOp call (e.g., `putStrLn_`).
+                // `seq` is lowered structurally to a forcing Case by the
+                // translator (#954); a GRIN App named `seq` is therefore an
+                // ordinary user-defined function, never a PrimOp to dispatch.
                 if (PrimOp.fromString(app.name.base)) |op| {
-                    break :b try self.evalPrimOp(op, app.args);
+                    if (op != .seq) break :b try self.evalPrimOp(op, app.args);
                 }
 
                 // Check if this is a prim-prefixed function call
@@ -2892,4 +2895,86 @@ test "eval: (>>) arity mismatch" {
     defer evaluator.deinit();
 
     try testing.expectError(EvalError.ArityMismatch, evaluator.eval(body));
+}
+
+test "eval: App named seq dispatches to a user-defined function (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Def: seq a b = a  (user unique, not canonical)
+    const a = testName("a", 7001);
+    const b = testName("b", 7002);
+    const params = [_]Name{ a, b };
+    const ret_a = try alloc.create(ast.Expr);
+    ret_a.* = .{ .Return = .{ .Var = a } };
+    const seq_def = ast.Def{
+        .name = testName("seq", 7000),
+        .params = &params,
+        .body = ret_a,
+    };
+    const defs = try alloc.alloc(ast.Def, 1);
+    defs[0] = seq_def;
+    const program = ast.Program{
+        .defs = defs,
+        .field_types = .{},
+        .arities = .{},
+    };
+
+    var evaluator = try GrinEvaluator.init(testing.allocator, &program, testing.io);
+    defer evaluator.deinit();
+
+    const args = [_]Val{
+        .{ .Lit = .{ .Int = 7 } },
+        .{ .Lit = .{ .Int = 9 } },
+    };
+    const call = try alloc.create(ast.Expr);
+    call.* = .{ .App = .{
+        .name = testName("seq", 7000),
+        .args = &args,
+    } };
+    const result = try evaluator.eval(call);
+    try testing.expectEqual(@as(i64, 7), result.Lit.Int);
+}
+
+test "eval: seq-lowered over-application Case applies function (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // id x = x
+    const x = testName("x", 8001);
+    const params = [_]Name{x};
+    const id_body = try alloc.create(ast.Expr);
+    id_body.* = .{ .Return = .{ .Var = x } };
+    const id_def = ast.Def{
+        .name = testName("id", 8000),
+        .params = &params,
+        .body = id_body,
+    };
+    const defs = try alloc.alloc(ast.Def, 1);
+    defs[0] = id_def;
+    const program = ast.Program{
+        .defs = defs,
+        .field_types = .{},
+        .arities = .{},
+    };
+
+    // main body ≈ case 1 of _ -> id 9  (what seq 1 id 9 lowers to)
+    const call_args = [_]Val{.{ .Lit = .{ .Int = 9 } }};
+    const call = try alloc.create(ast.Expr);
+    call.* = .{ .App = .{ .name = testName("id", 8000), .args = &call_args } };
+    const alts = try alloc.alloc(ast.Alt, 1);
+    alts[0] = .{ .pat = ast.CPat{ .DefaultPat = {} }, .body = call };
+    const body = try alloc.create(ast.Expr);
+    body.* = .{ .Case = .{
+        .scrutinee = .{ .Lit = .{ .Int = 1 } },
+        .alts = alts,
+    } };
+
+    var evaluator = try GrinEvaluator.init(testing.allocator, &program, testing.io);
+    defer evaluator.deinit();
+
+    const result = try evaluator.eval(body);
+    try testing.expectEqual(@as(i64, 9), result.Lit.Int);
 }

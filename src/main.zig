@@ -719,8 +719,10 @@ fn cmdGrin(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     // ── Lambda lift + translate the merged whole-program Core to GRIN ──
     // The merged Core is self-contained (boot stack is source-compiled into
     // it), so there is no external scope.
+    var seq_identity = try rusholme.core.seq_identity.collect(arena_alloc, &.{session_result.result.core});
+    defer seq_identity.deinit(arena_alloc);
     const lift_result = try rusholme.core.lift.lambdaLift(arena_alloc, session_result.result.core, null, 0);
-    const grin_result = try rusholme.grin.translate.translateProgram(arena_alloc, lift_result.program, null, null, null, null, 0);
+    const grin_result = try rusholme.grin.translate.translateProgramWithSeqIdentity(arena_alloc, lift_result.program, null, null, null, null, 0, &seq_identity);
     const grin_prog = grin_result.program;
 
     // ── Pretty-print ───────────────────────────────────────────────────
@@ -765,8 +767,10 @@ fn cmdLl(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     // Same front-end output as `rhc grin`: boot modules are source-compiled
     // into the merged Core, so there is no external scope.
     const core_prog = session_result.result.core;
+    var seq_identity = try rusholme.core.seq_identity.collect(arena_alloc, &.{core_prog});
+    defer seq_identity.deinit(arena_alloc);
     const lift_result = try rusholme.core.lift.lambdaLift(arena_alloc, core_prog, null, 0);
-    const grin_result = try rusholme.grin.translate.translateProgram(arena_alloc, lift_result.program, null, null, null, null, 0);
+    const grin_result = try rusholme.grin.translate.translateProgramWithSeqIdentity(arena_alloc, lift_result.program, null, null, null, null, 0, &seq_identity);
     const grin_prog = grin_result.program;
 
     // ── Translate to LLVM ──────────────────────────────────────────────
@@ -1005,6 +1009,16 @@ fn cmdBuild(
         }
     }
 
+    // Canonical `seq` identities across all modules (#954): resolves the
+    // GHC.Base `seq = primSeq` alias and RHC.Prim wrapper once, so every
+    // per-module GRIN translation recognises the real `seq` (and only it).
+    var seq_identity = rusholme.core.seq_identity.Identity{};
+    defer seq_identity.deinit(arena_alloc);
+    for (module_order) |mod_name| {
+        const core_prog = session.programs.get(mod_name) orelse continue;
+        try seq_identity.collectInto(arena_alloc, &.{core_prog});
+    }
+
     // ── Whole-program demand (strictness) analysis (#802) ───────────────
     // Runs after specialisation so class-method calls are already direct
     // calls to instance methods (better strictness). The resulting
@@ -1078,7 +1092,7 @@ fn cmdBuild(
         const core_prog = session.programs.get(mod_name) orelse continue;
         const lift_result = try rusholme.core.lift.lambdaLift(arena_alloc, core_prog, cross_module_scope, next_lift_id);
         next_lift_id = lift_result.next_lifted_id;
-        const grin_result = try rusholme.grin.translate.translateProgram(arena_alloc, lift_result.program, &cross_module_arities, &cross_module_con_map, strict_params, strict_lets, next_grin_name_counter);
+        const grin_result = try rusholme.grin.translate.translateProgramWithSeqIdentity(arena_alloc, lift_result.program, &cross_module_arities, &cross_module_con_map, strict_params, strict_lets, next_grin_name_counter, &seq_identity);
         next_grin_name_counter = grin_result.next_name_counter;
         const grin_prog = grin_result.program;
         try per_module_grin.append(arena_alloc, grin_prog);

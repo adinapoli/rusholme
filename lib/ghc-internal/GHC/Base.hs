@@ -15,6 +15,7 @@ module GHC.Base
     , String
     -- Error
     , error
+    , seq
     -- IO
     , putChar, putStr, putStrLn
     -- Boolean
@@ -79,6 +80,9 @@ infixr 2 ||
 
 error :: String -> a
 error = primError
+
+seq :: a -> b -> b
+seq = primSeq
 
 -- ========================================================================
 -- IO wrappers

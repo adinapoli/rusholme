@@ -291,6 +291,12 @@ fn evalControlPrim(op: PrimOp, args: []const Value) EvalError!Value {
             std.log.err("Reached unreachable PrimOp", .{});
             return EvalError.RuntimeError;
         },
+        // Canonical `seq` is lowered structurally to a forcing GRIN `Case`
+        // by the Core→GRIN translator, and the GRIN evaluator skips raw
+        // `seq` PrimOp dispatch (see `src/grin/evaluator.zig`, #954).
+        // Reaching this arm means a raw `seq` application escaped lowering;
+        // report it explicitly rather than relying on the catch-all.
+        .seq => EvalError.NotImplemented,
         else => EvalError.NotImplemented,
     };
 }
@@ -501,6 +507,15 @@ test "evalPrimOp: arity mismatch" {
     const args = [_]Value{Value.fromInt(1)};
     const result = evalPrimOp(ctx, .add_Int, &args);
     try testing.expectError(EvalError.ArityMismatch, result);
+}
+
+test "evalPrimOp: seq is lowered structurally, not dispatched (#954)" {
+    var heap = try Heap.init(testing.allocator);
+    defer heap.deinit();
+    const ctx = EvalContext.init(testing.allocator, &heap, testing.io);
+
+    const args = [_]Value{ Value.fromInt(1), Value.fromInt(2) };
+    try testing.expectError(EvalError.NotImplemented, evalPrimOp(ctx, .seq, &args));
 }
 
 test "evalPrimOp: type error" {

@@ -239,6 +239,13 @@ pub const RenameEnv = struct {
     /// `import A (T(..))` must not demote a shared type/constructor unique
     /// back to type-only.
     term_visible_uniques: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Uniques of names seeded from imported module interfaces.  Imported
+    /// names are shadowable by a local top-level definition (Haskell 2010
+    /// §5.3), even when the import's unique lies outside the reserved
+    /// builtin range — boot modules such as GHC.Base mint fresh uniques for
+    /// their binders (e.g. `seq`), so the reserved-range test alone would
+    /// misreport a shadowed `seq` as a duplicate definition (#954).
+    imported_uniques: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -283,6 +290,21 @@ pub const RenameEnv = struct {
         self.visible_class_names.deinit(self.alloc);
         self.type_only_uniques.deinit(self.alloc);
         self.term_visible_uniques.deinit(self.alloc);
+        self.imported_uniques.deinit(self.alloc);
+    }
+
+    /// Record that `name` was imported so a local top-level definition may
+    /// shadow it without triggering a duplicate-definition diagnostic.
+    pub fn markImportedName(self: *RenameEnv, name: Name) std.mem.Allocator.Error!void {
+        try self.imported_uniques.put(self.alloc, name.unique.value, {});
+    }
+
+    /// Can a local top-level binding shadow an existing binding with this
+    /// unique?  Reserved uniques are wired-in builtins; imported uniques
+    /// come from seeded module interfaces.
+    fn isShadowable(self: *const RenameEnv, existing: Name) bool {
+        return existing.unique.value < Known.reserved_range_end or
+            self.imported_uniques.contains(existing.unique.value);
     }
 
     /// Enable the `fromInteger` literal rewrite (#140) for a
@@ -474,6 +496,7 @@ pub const RenameEnv = struct {
         // as E003 even though no import spec hid them.
         if (filterAllowsValue(filter, ">>=")) try self.scope.bind(">>=", Known.Fn.bind);
         if (filterAllowsValue(filter, ">>")) try self.scope.bind(">>", Known.Fn.then);
+        if (filterAllowsValue(filter, "seq")) try self.scope.bind("seq", Known.Fn.seq);
     }
 };
 
@@ -749,13 +772,13 @@ pub fn rename(module: ast.Module, env: *RenameEnv) !RenamedModule {
         switch (decl) {
             .FunBind => |fb| {
                 if (env.scope.boundInCurrentFrame(fb.name)) {
-                    // Check if it is a Prelude built-in being shadowed.
-                    // User-defined functions are allowed to shadow built-ins
-                    // (e.g. defining a custom `head`).  Only genuine
-                    // duplicate user-level definitions are rejected.
+                    // Check if it is a Prelude built-in or imported name
+                    // being shadowed.  User-defined functions are allowed to
+                    // shadow built-ins/imports (e.g. defining a custom
+                    // `head`/`seq`).  Only genuine duplicate user-level
+                    // definitions are rejected.
                     const existing = env.scope.lookup(fb.name).?;
-                    const is_builtin = existing.unique.value < Known.reserved_range_end;
-                    if (!is_builtin) {
+                    if (!env.isShadowable(existing)) {
                         // Genuine duplicate top-level binding.
                         const msg = try std.fmt.allocPrint(
                             env.alloc,
@@ -858,8 +881,7 @@ fn collectConstructorBinders(
     for (constructors) |con| {
         if (env.scope.boundInCurrentFrame(con.name)) {
             const existing = env.scope.lookup(con.name).?;
-            const is_builtin = existing.unique.value < Known.reserved_range_end;
-            if (!is_builtin) {
+            if (!env.isShadowable(existing)) {
                 // Genuine duplicate constructor definition.
                 const msg = try std.fmt.allocPrint(env.alloc, "duplicate definition: `{s}`", .{con.name});
                 try env.diags.emit(env.alloc, .{
@@ -2894,6 +2916,47 @@ test "rename: user-defined function may shadow a Prelude built-in" {
     const head_name = rm.declarations[0].FunBind.name;
     try testing.expectEqualStrings("head", head_name.base);
     try testing.expect(head_name.unique.value >= Known.reserved_range_end);
+}
+
+test "rename: user-defined function may shadow imported Prelude seq (#954)" {
+    // Boot modules assign fresh uniques to their exported binders, so Prelude's
+    // re-exported `seq` is NOT in the reserved range.  A local definition
+    // still shadows it (Haskell 2010 §5.3) without a duplicate error.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var supply = UniqueSupply{};
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    var env = try RenameEnv.init(alloc, &supply, &diags, false);
+    defer env.deinit();
+
+    // Simulate `seedRenamerFromImports` for Prelude's `seq` re-export.
+    const imported_seq = Name{ .base = "seq", .unique = .{ .value = 1254 } };
+    try env.scope.bind("seq", imported_seq);
+    try env.markImportedName(imported_seq);
+
+    // `seq x = x`  (shadows the imported `seq`)
+    const body = ast.Expr{ .Var = testQName("x") };
+    const decls = [_]ast.Decl{.{ .FunBind = .{
+        .name = "seq",
+        .equations = &.{.{
+            .patterns = &.{testPatternVar("x")},
+            .rhs = .{ .UnGuarded = body },
+            .where_clause = null,
+            .span = testSpan(),
+        }},
+        .span = testSpan(),
+    } }};
+    const module = makeModule(&decls);
+    const rm = try rename(module, &env);
+
+    try testing.expect(!diags.hasErrors());
+    const seq_name = rm.declarations[0].FunBind.name;
+    try testing.expectEqualStrings("seq", seq_name.base);
+    try testing.expect(seq_name.unique.value >= Known.reserved_range_end);
+    try testing.expect(seq_name.unique.value != imported_seq.unique.value);
 }
 
 // ── Issue #316: Duplicate record field name validation ─────────────────

@@ -1151,3 +1151,32 @@ test "repl: Data.Char isSpace resolves and Data.List (++) survives (#973)" {
     try testing.expectEqual(Status.success, words_result.status);
     try testing.expectEqualStrings("\"True\"", words_result.value);
 }
+
+test "repl: seq over-application and section evaluate (#954)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = Session.init(alloc, testing_io) catch |err| {
+        std.debug.panic("Failed to init session: {}", .{err});
+    };
+    defer session.deinit();
+
+    session.pipeline.enable_show_wrapping = false;
+
+    // `seq 1 id 2` is `(seq 1 id) 2` = `id 2` = 2: the extra argument must
+    // be applied inside the forcing Case, not dropped or turned into a raw
+    // `seq` App that the evaluator cannot dispatch (#954).
+    const over_app = evaluate(alloc, &session, "seq 1 id 2") catch |err| {
+        std.debug.panic("seq over-application failed: {s}", .{@errorName(err)});
+    };
+    try testing.expectEqual(Status.success, over_app.status);
+    try testing.expectEqualStrings("2", over_app.value);
+
+    // `seq x $ y` must work like `seq x y` after `$` promotion.
+    const dollar = evaluate(alloc, &session, "seq (1 :: Int) $ (5 :: Int)") catch |err| {
+        std.debug.panic("seq with $ failed: {s}", .{@errorName(err)});
+    };
+    try testing.expectEqual(Status.success, dollar.status);
+    try testing.expectEqualStrings("5", dollar.value);
+}

@@ -18,6 +18,7 @@ module Prelude
     , (==), (/=), (<), (>), (<=), (>=), compare
     , putChar, putStr, putStrLn
     , error
+    , seq
     , intToChar, charToInt
     , intToDouble, doubleToInt
     , Num(..)
