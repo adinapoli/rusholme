@@ -2413,7 +2413,7 @@ test "compileProgram: a parse error in a compiled module is reported (#961)" {
         \\{-# LANGUAGE NoImplicitPrelude #-}
         \\module Main where
         \\foo :: Char
-        \\foo = 'x' 'y' where
+        \\foo = 'x' +
         \\
     ;
     var r = try compileProgram(alloc, io, &.{.{
@@ -2446,7 +2446,7 @@ test "compileProgram: a parse error is attributed to the module it is in (#961)"
         \\{-# LANGUAGE NoImplicitPrelude #-}
         \\module Broken where
         \\broken :: Char
-        \\broken = 'x' 'y' where
+        \\broken = 'x' +
         \\
     ;
     const main_src =

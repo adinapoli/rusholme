@@ -128,6 +128,18 @@ pub const LayoutProcessor = struct {
             break :t t;
         } else self.lexer.nextToken();
 
+        // 2.5. An EOF directly after a layout keyword (e.g. `module M where`)
+        //      still opens a layout block. With no following token, that block
+        //      is empty (Haskell 2010 §10.3, case 4: n <= m). Defer the EOF so
+        //      it closes this empty block before any enclosing implicit
+        //      contexts. Tracked in #1002.
+        if (tok.token == .eof and self.layout_pending) {
+            self.layout_pending = false;
+            self.peeked_token = tok;
+            try self.pending.append(self.allocator, LocatedToken.init(.v_close_brace, tok.span));
+            return LocatedToken.init(.v_open_brace, tok.span);
+        }
+
         // 3. Handle EOF.
         if (tok.token == .eof) {
             return self.handleEOF(tok);
@@ -593,6 +605,47 @@ test "Layout: actual empty block" {
     try expectToken(&layout, .equals);
     try expectToken(&layout, Token{ .lit_integer = 1 });
     try expectToken(&layout, .v_close_brace); // module
+    try expectToken(&layout, .eof);
+}
+
+test "Layout: empty module body at EOF" {
+    // Regression test for #1002: a module whose `where` is followed directly by
+    // EOF must still open an empty layout block (Haskell 2010 §10.3, case 4).
+    const allocator = std.testing.allocator;
+    var lexer = Lexer.init(allocator, "module M where", 0);
+    var layout = LayoutProcessor.init(allocator, &lexer);
+    defer layout.deinit();
+
+    try expectToken(&layout, .kw_module);
+    try expectToken(&layout, Token{ .conid = "M" });
+    try expectToken(&layout, .kw_where);
+    try expectToken(&layout, .v_open_brace);
+    try expectToken(&layout, .v_close_brace);
+    try expectToken(&layout, .eof);
+}
+
+test "Layout: empty module body at EOF closes enclosing context" {
+    // The empty block opened at EOF must close before any enclosing implicit
+    // context (here the module body), preserving nesting order (#1002).
+    const allocator = std.testing.allocator;
+    var lexer = Lexer.init(allocator,
+        \\module M where
+        \\f = x where
+    , 0);
+    var layout = LayoutProcessor.init(allocator, &lexer);
+    defer layout.deinit();
+
+    try expectToken(&layout, .kw_module);
+    try expectToken(&layout, Token{ .conid = "M" });
+    try expectToken(&layout, .kw_where);
+    try expectToken(&layout, .v_open_brace); // module body (opened at `f`)
+    try expectToken(&layout, Token{ .varid = "f" });
+    try expectToken(&layout, .equals);
+    try expectToken(&layout, Token{ .varid = "x" });
+    try expectToken(&layout, .kw_where);
+    try expectToken(&layout, .v_open_brace); // empty where body at EOF
+    try expectToken(&layout, .v_close_brace); // close inner empty where
+    try expectToken(&layout, .v_close_brace); // close module body
     try expectToken(&layout, .eof);
 }
 
