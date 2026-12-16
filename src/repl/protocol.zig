@@ -8,7 +8,11 @@ const Allocator = std.mem.Allocator;
 
 const testing_io = testing.io;
 
+const builtin = @import("builtin");
 const Session = @import("session.zig").Session;
+const grin_ast = @import("../grin/ast.zig");
+const is_wasi = builtin.target.os.tag == .wasi;
+const tag_registry_mod = if (!is_wasi) @import("../backend/tag_registry.zig") else struct {};
 const typequery = @import("typequery.zig");
 const Diagnostic = @import("../diagnostics/diagnostic.zig").Diagnostic;
 
@@ -62,22 +66,32 @@ test "protocol: Status enum has expected variants" {
 pub fn evaluate(allocator: Allocator, session: *Session, input: []const u8) !ProtocolResult {
     // Delegate to Session.eval which handles expression vs declaration
     const session_result = session.eval(input) catch |err| {
-        // On error, return error status with diagnostics
-        const diags = session.getDiagnosticsForInput(allocator, input) catch &.{};
-
-        // Build error result - if no diagnostics, capture what we can from the error
+        // On error, return error status with structured diagnostics.
+        // Session.eval records execution/JIT failures as diagnostics; if a
+        // failure somehow escaped without one, synthesize it here rather
+        // than exposing only an @errorName string.
+        var diags = session.getDiagnosticsForInput(allocator, input) catch &.{};
+        if (diags.len == 0) {
+            session.recordRuntimeError(err);
+            diags = session.getDiagnosticsForInput(allocator, input) catch &.{};
+        }
         if (diags.len > 0) {
+            const primary = blk: {
+                var chosen = diags[0].message;
+                for (diags) |diag| {
+                    if (diag.severity == .@"error") chosen = diag.message;
+                }
+                break :blk chosen;
+            };
             return ProtocolResult{
                 .status = .failed,
-                .value = diags[0].message,
+                .value = primary,
                 .diagnostics = diags,
             };
         }
 
-        // No diagnostics available — format the error itself so the user
-        // gets something more useful than a generic "evaluation failed".
-        // Allocate via the session so the string has the same lifetime as
-        // all other ProtocolResult.value strings (session-owned, #503).
+        // Last resort (allocation failed while recording): keep the error
+        // name so the caller still receives a failure status.
         const msg = std.fmt.allocPrint(session.allocator, "Runtime error: {s} while evaluating: {s}", .{ @errorName(err), input }) catch "evaluation failed";
         return ProtocolResult{
             .status = .failed,
@@ -131,7 +145,7 @@ pub fn typeOf(allocator: Allocator, session: *Session, input: []const u8) !Proto
     // Diagnostics are owned by session.last_diagnostics.
     return ProtocolResult{
         .status = .success,
-        .value = query_result.display,  // Full "<expr> :: <type>" string
+        .value = query_result.display, // Full "<expr> :: <type>" string
         .diagnostics = &.{},
     };
 }
@@ -207,4 +221,40 @@ test "protocol: error result value is session-owned and survives across calls" {
     const ok_result = try evaluate(alloc, &session, "42");
     try testing.expectEqual(Status.success, ok_result.status);
     try testing.expectEqualStrings("42", ok_result.value);
+}
+
+test "protocol: tag space exhaustion surfaces a structured diagnostic (#964)" {
+    if (is_wasi) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var session = try Session.init(alloc, testing_io);
+    defer session.deinit();
+    session.pipeline.enable_show_wrapping = false;
+
+    const cap: usize = @intCast(tag_registry_mod.TagRegistry.fun_limit - tag_registry_mod.TagRegistry.fun_base);
+    var i: usize = 0;
+    while (session.engine.registry.fun_tags.count() < cap) : (i += 1) {
+        const tag = grin_ast.Tag{
+            .tag_type = .Fun,
+            .name = .{ .base = "fill", .unique = .{ .value = 700_000 + i } },
+        };
+        session.engine.registry.register(alloc, tag, 0) catch break;
+    }
+    try testing.expectEqual(@as(u32, @intCast(cap)), session.engine.registry.fun_tags.count());
+
+    const result = try evaluate(alloc, &session, "zzz x = x");
+    try testing.expectEqual(Status.failed, result.status);
+    try testing.expect(result.diagnostics.len > 0);
+    var found = false;
+    for (result.diagnostics) |diag| {
+        if (diag.severity == .@"error" and std.mem.indexOf(u8, diag.message, "tag space exhausted") != null) {
+            found = true;
+            try testing.expectEqual(@import("../diagnostics/diagnostic.zig").DiagnosticCode.runtime_error, diag.code);
+        }
+    }
+    try testing.expect(found);
+    try testing.expect(std.mem.indexOf(u8, result.value, "tag space exhausted") != null);
 }

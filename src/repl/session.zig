@@ -400,6 +400,35 @@ pub const Session = struct {
         }
     }
 
+    /// Record a runtime/JIT error as a session-owned structured diagnostic
+    /// so protocol/CLI/server layers can render it instead of falling back
+    /// to `@errorName`.  Called after compilation succeeded and the failure
+    /// came from execution or JIT module registration.
+    pub fn recordRuntimeError(self: *Session, err: anyerror) void {
+        const message = switch (err) {
+            error.TagSpaceExhausted => std.fmt.allocPrint(
+                self.allocator,
+                "tag space exhausted: program uses more tag discriminants than the RTS pointer-mask table supports (limit 0x4000 / 16384)",
+                .{},
+            ) catch return,
+            else => std.fmt.allocPrint(
+                self.allocator,
+                "runtime error: {s}",
+                .{@errorName(err)},
+            ) catch return,
+        };
+        const span = SourceSpan.init(SourcePos.init(0, 1, 1), SourcePos.init(0, 1, 1));
+        const code: DiagnosticCode = if (err == error.OutOfMemory) .out_of_memory else .runtime_error;
+        self.last_diagnostics.append(self.allocator, .{
+            .severity = .@"error",
+            .code = code,
+            .span = span,
+            .message = message,
+        }) catch {
+            self.allocator.free(message);
+        };
+    }
+
     /// Map a `CompileError` that produced no error diagnostic to a
     /// diagnostic code that does not mislabel it as a source parse error.
     fn diagnosticCodeForCompileError(err: CompileError) DiagnosticCode {
@@ -974,7 +1003,10 @@ pub const Session = struct {
                         .field_types = process.compile.program.field_types,
                         .arities = process.compile.program.arities,
                     };
-                    const exec = try self.engine.execute(&merged_program);
+                    const exec = self.engine.execute(&merged_program) catch |err| {
+                        self.recordRuntimeError(err);
+                        return err;
+                    };
                     self.allocator.free(all_defs);
                     // expression_io: display was handled by putStrLn side
                     // effect; suppress the Unit return value.
@@ -987,7 +1019,10 @@ pub const Session = struct {
                     // JIT path: pass only the expression's def. Previously-
                     // declared functions are already in the JIT's main dylib
                     // and will be resolved automatically by the ORC linker.
-                    const exec = try self.engine.execute(&process.compile.program);
+                    const exec = self.engine.execute(&process.compile.program) catch |err| {
+                        self.recordRuntimeError(err);
+                        return err;
+                    };
                     // expression_io: display was handled by putStrLn side
                     // effect; suppress the Unit return value.
                     if (process.compile.kind == .expression_io) {
@@ -1000,7 +1035,10 @@ pub const Session = struct {
                 if (!is_wasi) {
                     // JIT path: add declarations to the JIT engine so
                     // their symbols are available for future expressions.
-                    try self.engine.addDeclarations(&process.compile.program);
+                    self.engine.addDeclarations(&process.compile.program) catch |err| {
+                        self.recordRuntimeError(err);
+                        return err;
+                    };
                 }
                 return .{ .value = "" };
             },
