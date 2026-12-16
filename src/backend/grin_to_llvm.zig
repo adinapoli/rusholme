@@ -756,6 +756,7 @@ pub const TranslationError = error{
     UnknownFunction,
     OutOfMemory,
     UnimplementedPattern,
+    TagSpaceExhausted,
 };
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1372,7 +1373,10 @@ pub const GrinTranslator = struct {
     pub fn translateProgramToModule(self: *GrinTranslator, program: grin.Program) TranslationError!llvm.Module {
         // Register tags from the current program into the shared registry.
         // The registry is append-only: prior discriminants are preserved.
-        self.registry.registerDefsAndBodies(self.allocator, program.defs) catch return error.OutOfMemory;
+        self.registry.registerDefsAndBodies(self.allocator, program.defs) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TagSpaceExhausted => error.TagSpaceExhausted,
+        };
 
         // Merge constructor field types from the GRIN program's field_types map.
         self.registry.registerFieldTypes(self.allocator, program.field_types) catch return error.OutOfMemory;
@@ -4271,6 +4275,106 @@ pub const GrinTranslator = struct {
     // The REPL path continues to use the inline `forceValueToWhnf` because
     // it needs cross-session tag accumulation via `extra_tag_defs`.
 
+    /// Exact number of cases in the dense eval switch: every F tag plus
+    /// every saturated P(0) tag.  `Ind` is peeled into the default path and
+    /// constructors are never eval cases (#964).
+    fn countEvalCases(self: *const GrinTranslator) u32 {
+        var n: u32 = 0;
+        var ftag_iter = self.registry.fun_tags.iterator();
+        while (ftag_iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (self.registry.discriminants.contains(key) and
+                self.registry.fun_tag_names.contains(key)) n += 1;
+        }
+        var ptag_iter = self.registry.partial_tags.iterator();
+        while (ptag_iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (!self.registry.discriminants.contains(key)) continue;
+            const info = self.registry.partial_tag_info.get(key) orelse continue;
+            if (info.missing == 0) n += 1;
+        }
+        return n;
+    }
+
+    /// Get-or-define the outlined per-tag eval stub
+    /// `__rhc_eval_stub_<disc>(thunk) -> result`.
+    ///
+    /// The stub loads the `n_fields` captured arguments via
+    /// `rts_load_field` and calls `target_name`.  It is internal and
+    /// `noinline` so `-O2` keeps the hot `__rhc_force` loop I-cache
+    /// resident, and it is shared by `__rhc_force` and `__rhc_perform` in
+    /// the same module (callers differ only in memoisation, #964).
+    fn getOrDefineEvalStub(
+        self: *GrinTranslator,
+        disc: i64,
+        target_name: grin.Name,
+        n_fields: u32,
+    ) TranslationError!llvm.Value {
+        const ptr_ty = ptrType();
+        const rts_load_fn = declareRtsLoadField(self.module);
+
+        var name_buf: [64]u8 = undefined;
+        const written = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "__rhc_eval_stub_{d}", .{disc}) catch
+            unreachable;
+        name_buf[written.len] = 0;
+        const stub_name = name_buf[0..written.len :0];
+
+        if (c.LLVMGetNamedFunction(self.module, stub_name.ptr)) |existing| return existing;
+
+        var param_types = [_]llvm.Type{ptr_ty};
+        const fn_type = llvm.functionType(ptr_ty, &param_types, false);
+        const func = llvm.addFunction(self.module, stub_name, fn_type);
+        c.LLVMSetLinkage(func, c.LLVMInternalLinkage);
+        const ctx = c.LLVMGetModuleContext(self.module);
+        const kind_id = c.LLVMGetEnumAttributeKindForName("noinline", "noinline".len);
+        const attr = c.LLVMCreateEnumAttribute(ctx, kind_id, 0);
+        const fn_index: c_uint = @bitCast(@as(c_int, c.LLVMAttributeFunctionIndex));
+        c.LLVMAddAttributeAtIndex(func, fn_index, attr);
+
+        const saved_bb = c.LLVMGetInsertBlock(self.builder);
+        defer if (saved_bb != null) llvm.positionBuilderAtEnd(self.builder, saved_bb);
+
+        const entry_bb = llvm.appendBasicBlock(func, "entry");
+        llvm.positionBuilderAtEnd(self.builder, entry_bb);
+
+        const thunk = c.LLVMGetParam(func, 0);
+        const call_args = try self.allocator.alloc(llvm.Value, n_fields);
+        defer self.allocator.free(call_args);
+        for (0..n_fields) |fi| {
+            var fld_args = [_]llvm.Value{
+                thunk,
+                c.LLVMConstInt(llvm.i32Type(), @intCast(fi), 0),
+            };
+            const loaded = c.LLVMBuildCall2(
+                self.builder,
+                llvm.getFunctionType(rts_load_fn),
+                rts_load_fn,
+                &fld_args,
+                2,
+                "arg",
+            );
+            call_args[fi] = c.LLVMBuildIntToPtr(self.builder, loaded, ptr_ty, "arg_ptr");
+        }
+
+        const fn_name_z = self.formatName(target_name);
+        const callee_param_types = try self.allocator.alloc(llvm.Type, n_fields);
+        defer self.allocator.free(callee_param_types);
+        for (callee_param_types) |*pt| pt.* = ptr_ty;
+        const callee_type = llvm.functionType(ptr_ty, callee_param_types, false);
+        const callee = c.LLVMGetNamedFunction(self.module, fn_name_z) orelse
+            llvm.addFunction(self.module, fn_name_z, callee_type);
+        const result = c.LLVMBuildCall2(
+            self.builder,
+            callee_type,
+            callee,
+            @ptrCast(call_args.ptr),
+            @intCast(n_fields),
+            "result",
+        );
+        _ = llvm.buildRet(self.builder, result);
+        return func;
+    }
+
     /// Emit an eval function into the current module.
     ///
     /// `kind` selects both the symbol and the update discipline (#939):
@@ -4318,6 +4422,7 @@ pub const GrinTranslator = struct {
         const eval_bb = c.LLVMAppendBasicBlock(func, "eval");
         const check_bb = c.LLVMAppendBasicBlock(func, "check");
         const done_bb = c.LLVMAppendBasicBlock(func, "done");
+        const default_bb = c.LLVMAppendBasicBlock(func, "default");
 
         // ── entry: branch to eval loop ─────────────────────────────────
         llvm.positionBuilderAtEnd(self.builder, entry_bb);
@@ -4346,12 +4451,22 @@ pub const GrinTranslator = struct {
         const tag_gep = c.LLVMBuildGEP2(self.builder, header_ty, phi, &tag_idx, 2, "tag_gep");
         const tag_val = c.LLVMBuildLoad2(self.builder, i64_ty, tag_gep, "tag");
 
-        const n_cases = @as(u32, @intCast(self.registry.fun_tags.count() + self.registry.partial_tags.count())) + 1;
-        const sw = c.LLVMBuildSwitch(self.builder, tag_val, done_bb, n_cases);
+        const n_cases = self.countEvalCases();
+        const sw = c.LLVMBuildSwitch(self.builder, tag_val, default_bb, n_cases);
 
-        // ── Ind case: follow indirection ───────────────────────────────
+        // ── default: peel Ind out of the dense F ∪ P(0) switch ─────────
+        // Keeping the lone indirection tag in the same switch would widen
+        // the case range and defeat jump-table lowering (#964).
         const ind_bb = c.LLVMAppendBasicBlock(func, "ind");
-        c.LLVMAddCase(sw, c.LLVMConstInt(i64_ty, 0x101, 0), ind_bb);
+        llvm.positionBuilderAtEnd(self.builder, default_bb);
+        const is_ind = c.LLVMBuildICmp(
+            self.builder,
+            c.LLVMIntEQ,
+            tag_val,
+            c.LLVMConstInt(i64_ty, @intCast(@intFromEnum(rts_node.Tag.Ind)), 0),
+            "is_ind",
+        );
+        _ = c.LLVMBuildCondBr(self.builder, is_ind, ind_bb, done_bb);
 
         llvm.positionBuilderAtEnd(self.builder, ind_bb);
         var ind_load_args = [_]llvm.Value{
@@ -4393,40 +4508,14 @@ pub const GrinTranslator = struct {
 
             llvm.positionBuilderAtEnd(self.builder, ftag_bb);
 
-            // Load captured arguments from thunk fields.
-            const n_args = ftag_n_fields;
-            const call_args = try self.allocator.alloc(llvm.Value, n_args);
-            defer self.allocator.free(call_args);
-            for (0..n_args) |fi| {
-                var fld_args = [_]llvm.Value{
-                    phi,
-                    c.LLVMConstInt(llvm.i32Type(), @intCast(fi), 0),
-                };
-                const loaded = c.LLVMBuildCall2(
-                    self.builder,
-                    llvm.getFunctionType(rts_load_fn),
-                    rts_load_fn,
-                    &fld_args,
-                    2,
-                    "arg",
-                );
-                call_args[fi] = c.LLVMBuildIntToPtr(self.builder, loaded, ptr_ty, "arg_ptr");
-            }
-
-            // Call the thunk's function.
-            const fn_name_z = self.formatName(ftag_name);
-            const fn_param_types = try self.allocator.alloc(llvm.Type, n_args);
-            defer self.allocator.free(fn_param_types);
-            for (0..n_args) |pi| fn_param_types[pi] = ptr_ty;
-            const callee_type = llvm.functionType(ptr_ty, fn_param_types, false);
-            const callee = c.LLVMGetNamedFunction(self.module, fn_name_z) orelse
-                llvm.addFunction(self.module, fn_name_z, callee_type);
+            const stub = try self.getOrDefineEvalStub(ftag_disc, ftag_name, ftag_n_fields);
+            var stub_args = [_]llvm.Value{phi};
             const result = c.LLVMBuildCall2(
                 self.builder,
-                callee_type,
-                callee,
-                @ptrCast(call_args.ptr),
-                @intCast(n_args),
+                llvm.getFunctionType(stub),
+                stub,
+                &stub_args,
+                1,
                 "result",
             );
 
@@ -4480,38 +4569,14 @@ pub const GrinTranslator = struct {
 
             llvm.positionBuilderAtEnd(self.builder, ptag_bb);
 
-            const fn_name_z = self.formatName(ptag_info.name);
-            const n_args = ptag_info.n_fields;
-            const call_args = try self.allocator.alloc(llvm.Value, n_args);
-            defer self.allocator.free(call_args);
-            for (0..n_args) |fi| {
-                var fld_args = [_]llvm.Value{
-                    phi,
-                    c.LLVMConstInt(llvm.i32Type(), @intCast(fi), 0),
-                };
-                const loaded = c.LLVMBuildCall2(
-                    self.builder,
-                    llvm.getFunctionType(rts_load_fn),
-                    rts_load_fn,
-                    &fld_args,
-                    2,
-                    "pap_arg",
-                );
-                call_args[fi] = c.LLVMBuildIntToPtr(self.builder, loaded, ptr_ty, "pap_ptr");
-            }
-
-            const fn_param_types = try self.allocator.alloc(llvm.Type, n_args);
-            defer self.allocator.free(fn_param_types);
-            for (0..n_args) |pi| fn_param_types[pi] = ptr_ty;
-            const callee_type = llvm.functionType(ptr_ty, fn_param_types, false);
-            const callee = c.LLVMGetNamedFunction(self.module, fn_name_z) orelse
-                llvm.addFunction(self.module, fn_name_z, callee_type);
+            const stub = try self.getOrDefineEvalStub(ptag_disc, ptag_info.name, ptag_info.n_fields);
+            var stub_args = [_]llvm.Value{phi};
             const result = c.LLVMBuildCall2(
                 self.builder,
-                callee_type,
-                callee,
-                @ptrCast(call_args.ptr),
-                @intCast(n_args),
+                llvm.getFunctionType(stub),
+                stub,
+                &stub_args,
+                1,
                 "pap_result",
             );
 
@@ -4707,6 +4772,7 @@ pub const GrinTranslator = struct {
         const eval_bb = c.LLVMAppendBasicBlock(self.current_func, "force.eval");
         const check_bb = c.LLVMAppendBasicBlock(self.current_func, "force.check");
         const done_bb = c.LLVMAppendBasicBlock(self.current_func, "force.done");
+        const default_bb = c.LLVMAppendBasicBlock(self.current_func, "force.default");
 
         _ = c.LLVMBuildBr(self.builder, eval_bb);
 
@@ -4735,12 +4801,22 @@ pub const GrinTranslator = struct {
         const tag_gep = c.LLVMBuildGEP2(self.builder, header_ty, phi, &tag_idx, 2, "force.tag_gep");
         const tag_val = c.LLVMBuildLoad2(self.builder, i64_ty, tag_gep, "force.tag");
 
-        const n_cases = @as(u32, @intCast(self.registry.fun_tags.count())) + 1; // F-tags + Ind
-        const sw = c.LLVMBuildSwitch(self.builder, tag_val, done_bb, n_cases);
+        // Dense F-tag switch with exact case count; Ind is peeled into
+        // the default path so the lone indirection tag does not widen the
+        // case range (#964).
+        const n_cases: u32 = @intCast(self.registry.fun_tags.count());
+        const sw = c.LLVMBuildSwitch(self.builder, tag_val, default_bb, n_cases);
 
-        // ── Ind case: follow indirection ───────────────────────────────
+        llvm.positionBuilderAtEnd(self.builder, default_bb);
+        const is_ind = c.LLVMBuildICmp(
+            self.builder,
+            c.LLVMIntEQ,
+            tag_val,
+            c.LLVMConstInt(i64_ty, @intCast(@intFromEnum(rts_node.Tag.Ind)), 0),
+            "force.is_ind",
+        );
         const ind_bb = c.LLVMAppendBasicBlock(self.current_func, "force.ind");
-        c.LLVMAddCase(sw, c.LLVMConstInt(llvm.i64Type(), 0x101, 0), ind_bb);
+        _ = c.LLVMBuildCondBr(self.builder, is_ind, ind_bb, done_bb);
 
         llvm.positionBuilderAtEnd(self.builder, ind_bb);
         var ind_load_args = [_]llvm.Value{
@@ -5451,4 +5527,336 @@ test "native main performs a thunk-valued tail action (#943)" {
 
     try std.testing.expect(std.mem.indexOf(u8, main_ir, "call ptr @__rhc_perform(") != null);
     try std.testing.expect(std.mem.indexOf(u8, main_ir, "ret i32 0") != null);
+}
+
+// ── #964 IR-level eval dispatch invariants ─────────────────────────────
+
+const eval_dispatch_fun_names = [_]grin.Name{
+    .{ .base = "f1", .unique = .{ .value = 301 } },
+    .{ .base = "f2", .unique = .{ .value = 302 } },
+    .{ .base = "f3", .unique = .{ .value = 303 } },
+};
+
+const eval_dispatch_unit_val = grin.Val{ .Unit = {} };
+const eval_dispatch_fields_1 = [_]grin.Val{eval_dispatch_unit_val};
+const eval_dispatch_fields_2 = [_]grin.Val{ eval_dispatch_unit_val, eval_dispatch_unit_val };
+const eval_dispatch_params_x = [_]grin.Name{.{ .base = "x", .unique = .{ .value = 901 } }};
+const eval_dispatch_params_xy = [_]grin.Name{
+    .{ .base = "x", .unique = .{ .value = 901 } },
+    .{ .base = "y", .unique = .{ .value = 902 } },
+};
+
+/// Synthetic GRIN program with interleaved Con, F, P(0) and P(n>0)
+/// tags, used to exercise `__rhc_force` / `__rhc_perform` dispatch.
+const EvalDispatchStorage = struct {
+    exprs: [32]grin.Expr = undefined,
+    defs: [8]grin.Def = undefined,
+    program: grin.Program = undefined,
+
+    fn build(self: *EvalDispatchStorage) grin.Program {
+        const con_a = grin.Tag{ .tag_type = .Con, .name = .{ .base = "ConA", .unique = .{ .value = 101 } } };
+        const con_b = grin.Tag{ .tag_type = .Con, .name = .{ .base = "ConB", .unique = .{ .value = 102 } } };
+        const con_c = grin.Tag{ .tag_type = .Con, .name = .{ .base = "ConC", .unique = .{ .value = 103 } } };
+        const p0_a = grin.Tag{ .tag_type = .{ .Partial = 0 }, .name = .{ .base = "p0a", .unique = .{ .value = 201 } } };
+        const p0_b = grin.Tag{ .tag_type = .{ .Partial = 0 }, .name = .{ .base = "p0b", .unique = .{ .value = 202 } } };
+        const p2_c = grin.Tag{ .tag_type = .{ .Partial = 2 }, .name = .{ .base = "p2c", .unique = .{ .value = 203 } } };
+
+        const stores = [_]grin.Val{
+            .{ .ConstTagNode = .{ .tag = con_a, .fields = &.{} } },
+            .{ .ConstTagNode = .{ .tag = p2_c, .fields = &eval_dispatch_fields_1 } },
+            .{ .ConstTagNode = .{ .tag = con_b, .fields = &eval_dispatch_fields_1 } },
+            .{ .ConstTagNode = .{ .tag = p0_a, .fields = &eval_dispatch_fields_1 } },
+            .{ .ConstTagNode = .{ .tag = con_c, .fields = &eval_dispatch_fields_2 } },
+            .{ .ConstTagNode = .{ .tag = p0_b, .fields = &eval_dispatch_fields_2 } },
+        };
+
+        var n: usize = 0;
+        self.exprs[n] = .{ .Return = .{ .Unit = {} } };
+        var term: *const grin.Expr = &self.exprs[n];
+        n += 1;
+        for (stores) |val| {
+            self.exprs[n] = .{ .Store = val };
+            const lhs = &self.exprs[n];
+            n += 1;
+            self.exprs[n] = .{ .Bind = .{ .lhs = lhs, .pat = .{ .Unit = {} }, .rhs = term } };
+            term = &self.exprs[n];
+            n += 1;
+        }
+
+        self.defs[0] = .{
+            .name = .{ .base = "tag_main", .unique = .{ .value = 500 } },
+            .params = &.{},
+            .body = term,
+        };
+
+        const fun_specs = [_]struct {
+            name: grin.Name,
+            params: []const grin.Name,
+            var_name: grin.Name,
+        }{
+            .{ .name = eval_dispatch_fun_names[0], .params = &eval_dispatch_params_x, .var_name = eval_dispatch_params_x[0] },
+            .{ .name = eval_dispatch_fun_names[1], .params = &eval_dispatch_params_xy, .var_name = eval_dispatch_params_xy[0] },
+            .{ .name = eval_dispatch_fun_names[2], .params = &eval_dispatch_params_x, .var_name = eval_dispatch_params_x[0] },
+        };
+        for (fun_specs, 0..) |spec, idx| {
+            self.exprs[n] = .{ .Return = .{ .Var = spec.var_name } };
+            self.defs[idx + 1] = .{ .name = spec.name, .params = spec.params, .body = &self.exprs[n] };
+            n += 1;
+        }
+
+        self.program = .{
+            .defs = self.defs[0 .. fun_specs.len + 1],
+            .field_types = .{},
+            .arities = .{},
+        };
+        return self.program;
+    }
+};
+
+/// Discriminants of the force switch cases: every F tag registered by the
+/// fixture plus every saturated P(0) tag (including intermediates).
+fn expectedForceDiscriminants(registry: *const TagRegistry, out: []i64) !usize {
+    var n: usize = 0;
+    for (eval_dispatch_fun_names) |name| {
+        const disc = registry.discriminant(.{ .tag_type = .Fun, .name = name }) orelse
+            return error.TestUnexpectedResult;
+        if (n >= out.len) return error.TestUnexpectedResult;
+        out[n] = disc;
+        n += 1;
+    }
+    var piter = registry.partial_tag_info.iterator();
+    while (piter.next()) |entry| {
+        if (entry.value_ptr.missing != 0) continue;
+        const disc = registry.discriminants.get(entry.key_ptr.*) orelse
+            return error.TestUnexpectedResult;
+        if (n >= out.len) return error.TestUnexpectedResult;
+        out[n] = disc;
+        n += 1;
+    }
+    return n;
+}
+
+fn countSubstring(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
+
+fn extractFunctionDefinition(ir: []const u8, name: []const u8) ?[]const u8 {
+    var name_buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(name_buf[0..], "@{s}(", .{name}) catch return null;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, ir, search_from, needle)) |idx| {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, ir[0..idx], '\n')) |nl| nl + 1 else 0;
+        if (std.mem.startsWith(u8, ir[line_start..], "define ")) {
+            const end_rel = std.mem.indexOf(u8, ir[idx..], "\n}") orelse return null;
+            return ir[line_start .. idx + end_rel + 2];
+        }
+        search_from = idx + needle.len;
+    }
+    return null;
+}
+
+fn countFunctionDefinitions(ir: []const u8, name: []const u8) usize {
+    var name_buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(name_buf[0..], "@{s}(", .{name}) catch return 0;
+    var count: usize = 0;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, ir, search_from, needle)) |idx| {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, ir[0..idx], '\n')) |nl| nl + 1 else 0;
+        if (std.mem.startsWith(u8, ir[line_start..], "define ")) count += 1;
+        search_from = idx + needle.len;
+    }
+    return count;
+}
+
+/// Parse the integer case labels of the first `switch i64 ... [ ... ]` in
+/// a function body.
+fn parseSwitchCases(func_ir: []const u8, out: []i64) !usize {
+    const sw_pos = std.mem.indexOf(u8, func_ir, "switch i64 ") orelse
+        return error.TestUnexpectedResult;
+    const open_pos = std.mem.indexOfScalarPos(u8, func_ir, sw_pos, '[') orelse
+        return error.TestUnexpectedResult;
+    const close_pos = std.mem.indexOfScalarPos(u8, func_ir, open_pos, ']') orelse
+        return error.TestUnexpectedResult;
+
+    var pos = open_pos + 1;
+    var count: usize = 0;
+    while (pos < close_pos) {
+        const case_pos = std.mem.indexOfPos(u8, func_ir, pos, "i64 ") orelse break;
+        if (case_pos >= close_pos) break;
+        const num_start = case_pos + "i64 ".len;
+        const comma = std.mem.indexOfScalarPos(u8, func_ir, num_start, ',') orelse
+            return error.TestUnexpectedResult;
+        if (comma > close_pos) break;
+        const num_text = std.mem.trim(u8, func_ir[num_start..comma], " \t");
+        if (count >= out.len) return error.TestUnexpectedResult;
+        out[count] = std.fmt.parseInt(i64, num_text, 10) catch return error.TestUnexpectedResult;
+        count += 1;
+        pos = comma + 1;
+    }
+    return count;
+}
+
+/// True when the function carries LLVM's `noinline` attribute, whether the
+/// IR printer rendered it inline on the define line or in its `#N` group.
+fn functionHasNoInline(ir: []const u8, func_ir: []const u8) bool {
+    const line_end = std.mem.indexOfScalar(u8, func_ir, '\n') orelse func_ir.len;
+    const header = func_ir[0..line_end];
+    if (std.mem.indexOf(u8, header, "noinline") != null) return true;
+    const hash = std.mem.indexOfScalar(u8, header, '#') orelse return false;
+    var num_end = hash + 1;
+    while (num_end < header.len and header[num_end] >= '0' and header[num_end] <= '9') : (num_end += 1) {}
+    if (num_end == hash + 1) return false;
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(needle_buf[0..], "attributes {s} = {{", .{header[hash..num_end]}) catch return false;
+    const start = std.mem.indexOf(u8, ir, needle) orelse return false;
+    const end = std.mem.indexOfScalarPos(u8, ir, start, '}') orelse return false;
+    return std.mem.indexOf(u8, ir[start .. end + 1], "noinline") != null;
+}
+
+test "grin_to_llvm: eval dispatch switch is dense and out-of-line (#964)" {
+    const alloc = std.testing.allocator;
+    var storage = EvalDispatchStorage{};
+    const program = storage.build();
+
+    var registry = tag_registry_mod.TagRegistry.init();
+    defer registry.deinit(alloc);
+    var translator = GrinTranslator.init(alloc, &registry);
+    defer translator.deinit();
+
+    const ir_raw = try translator.translateProgram(program);
+    const ir: [:0]u8 = ir_raw.ptr[0..ir_raw.len :0];
+    defer alloc.free(ir);
+
+    const force_ir = extractFunctionDefinition(ir, "__rhc_force") orelse
+        return error.TestUnexpectedResult;
+
+    var expected: [32]i64 = undefined;
+    const n_expected = try expectedForceDiscriminants(&registry, &expected);
+    try std.testing.expectEqual(@as(usize, 5), n_expected); // 3 F + 2 P(0)
+
+    var actual: [32]i64 = undefined;
+    const n_actual = try parseSwitchCases(force_ir, &actual);
+    std.sort.pdq(i64, actual[0..n_actual], {}, std.sort.asc(i64));
+    std.sort.pdq(i64, expected[0..n_expected], {}, std.sort.asc(i64));
+
+    // The switch cases span exactly the contiguous F ∪ P(0) range.
+    try std.testing.expectEqualSlices(i64, expected[0..n_expected], actual[0..n_actual]);
+    if (n_actual > 1) {
+        for (1..n_actual) |i| {
+            try std.testing.expectEqual(actual[i - 1] + 1, actual[i]);
+        }
+    }
+
+    // Ind is peeled into the default path, not a switch case; no Con tag
+    // may appear in the force switch.
+    const ind_tag: i64 = @intCast(@intFromEnum(rts_node.Tag.Ind));
+    for (actual[0..n_actual]) |disc| {
+        try std.testing.expect(disc != ind_tag);
+    }
+    var con_iter = registry.con_name_to_disc.valueIterator();
+    while (con_iter.next()) |disc_ptr| {
+        for (actual[0..n_actual]) |disc| {
+            try std.testing.expect(disc != disc_ptr.*);
+        }
+    }
+    var ind_cmp_buf: [64]u8 = undefined;
+    const ind_cmp = std.fmt.bufPrint(ind_cmp_buf[0..], "icmp eq i64 %tag, {d}", .{ind_tag}) catch
+        return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, force_ir, ind_cmp) != null);
+
+    // The only field load left in __rhc_force is the Ind peel itself; the
+    // per-tag loads and calls live in outlined stubs.
+    try std.testing.expectEqual(@as(usize, 1), countSubstring(force_ir, "call i64 @rts_load_field("));
+    for (expected[0..n_expected]) |disc| {
+        var call_buf: [96]u8 = undefined;
+        const call_needle = std.fmt.bufPrint(call_buf[0..], "call ptr @__rhc_eval_stub_{d}(", .{disc}) catch
+            return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, force_ir, call_needle) != null);
+    }
+}
+
+test "grin_to_llvm: force and perform share outlined thunk stubs (#964)" {
+    const alloc = std.testing.allocator;
+    var storage = EvalDispatchStorage{};
+    const program = storage.build();
+
+    var registry = tag_registry_mod.TagRegistry.init();
+    defer registry.deinit(alloc);
+    var translator = GrinTranslator.init(alloc, &registry);
+    defer translator.deinit();
+
+    const module = try translator.translateProgramToModule(program);
+    try llvm.verifyModule(module);
+    const ir_raw = llvm.printModuleToString(module, alloc) catch return error.OutOfMemory;
+    const ir: [:0]u8 = ir_raw.ptr[0..ir_raw.len :0];
+    defer alloc.free(ir);
+
+    const force_ir = extractFunctionDefinition(ir, "__rhc_force") orelse
+        return error.TestUnexpectedResult;
+    const perform_ir = extractFunctionDefinition(ir, "__rhc_perform") orelse
+        return error.TestUnexpectedResult;
+
+    var expected: [32]i64 = undefined;
+    const n_expected = try expectedForceDiscriminants(&registry, &expected);
+    try std.testing.expectEqual(@as(usize, 5), n_expected);
+
+    for (expected[0..n_expected]) |disc| {
+        var name_buf: [64]u8 = undefined;
+        const stub_name = std.fmt.bufPrint(name_buf[0..], "__rhc_eval_stub_{d}", .{disc}) catch
+            return error.TestUnexpectedResult;
+
+        // Exactly one definition per stub name: shared across both eval
+        // flavours without duplicate definitions or `.1` renames.
+        try std.testing.expectEqual(@as(usize, 1), countFunctionDefinitions(ir, stub_name));
+        const stub_ir = extractFunctionDefinition(ir, stub_name) orelse
+            return error.TestUnexpectedResult;
+        const define_line_end = std.mem.indexOfScalar(u8, stub_ir, '\n') orelse stub_ir.len;
+        const define_line = stub_ir[0..define_line_end];
+        try std.testing.expect(std.mem.indexOf(u8, define_line, "internal ") != null);
+        try std.testing.expect(functionHasNoInline(ir, stub_ir));
+
+        var call_buf: [96]u8 = undefined;
+        const call_needle = std.fmt.bufPrint(call_buf[0..], "call ptr @{s}(", .{stub_name}) catch
+            return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, force_ir, call_needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, perform_ir, call_needle) != null);
+    }
+
+    // Memoisation remains exclusive to the force path (#939).
+    const ind_tag: i64 = @intCast(@intFromEnum(rts_node.Tag.Ind));
+    var upd_buf: [64]u8 = undefined;
+    const upd_store = std.fmt.bufPrint(upd_buf[0..], "store i64 {d}", .{ind_tag}) catch
+        return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, force_ir, upd_store) != null);
+    try std.testing.expect(std.mem.indexOf(u8, perform_ir, upd_store) == null);
+}
+
+test "grin_to_llvm: translateProgramToModule maps TagSpaceExhausted (#964)" {
+    const alloc = std.testing.allocator;
+    var registry = TagRegistry.init();
+    defer registry.deinit(alloc);
+    var translator = GrinTranslator.init(alloc, &registry);
+    defer translator.deinit();
+
+    const fun_capacity: usize = @intCast(TagRegistry.fun_limit - TagRegistry.fun_base);
+    const one_param = [_]grin.Name{.{ .base = "x", .unique = .{ .value = 990_000 } }};
+    var body = grin.Expr{ .Return = .{ .Lit = .{ .Int = 0 } } };
+    const defs = try alloc.alloc(grin.Def, fun_capacity + 1);
+    defer alloc.free(defs);
+    for (defs, 0..) |*def, i| {
+        def.* = .{
+            .name = .{ .base = "overflow", .unique = .{ .value = 991_000 + i } },
+            .params = &one_param,
+            .body = &body,
+        };
+    }
+    const program = grin.Program{ .defs = defs, .field_types = .{}, .arities = .{} };
+    try std.testing.expectError(error.TagSpaceExhausted, translator.translateProgramToModule(program));
+    try std.testing.expectEqual(@as(u32, 0), registry.fun_tags.count());
 }

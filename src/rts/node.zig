@@ -108,6 +108,11 @@ pub const Tag = enum(u64) {
     _,
 };
 
+/// Exclusive upper bound on dynamic tag discriminants. User tags live in
+/// `[Tag.Data, max_tag_id)`, matching the Immix pointer-mask table size
+/// (`src/rts/immix.zig::MAX_TAG_ID`, #779/#964).
+pub const max_tag_id: u64 = 16 * 1024;
+
 // ═══════════════════════════════════════════════════════════════════════
 // Heap Node Structure
 // ═══════════════════════════════════════════════════════════════════════
@@ -462,6 +467,10 @@ test "rts_load_field reads stored values" {
     rts_store_field(n, 1, 0xBEEF);
     try std.testing.expectEqual(@as(u64, 0xDEAD), rts_load_field(n, 0));
     try std.testing.expectEqual(@as(u64, 0xBEEF), rts_load_field(n, 1));
+}
+
+test "node tag limit is the Immix mask table bound (#964)" {
+    try std.testing.expectEqual(@as(u64, 0x4000), max_tag_id);
 }
 
 test "0-field F-tag thunk: padded slot supports Ind update" {

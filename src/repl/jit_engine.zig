@@ -51,6 +51,8 @@ pub const JitError = error{
     RtsRegistrationFailed,
     /// Value is not a valid heap node (raw pointer to non-heap memory).
     InvalidNode,
+    /// Tag registry exhausted its discriminant space.
+    TagSpaceExhausted,
 };
 
 // ── JIT Engine ────────────────────────────────────────────────────────
@@ -118,8 +120,10 @@ pub const JitEngine = struct {
         // hits `case n < 0 of True … False …`, but the Bool node
         // produced by `primLtInt` carries the fallback discriminants
         // and never matches the case's later-assigned ones).
-        engine.registry.preregisterWiredInCons(allocator) catch
-            return JitError.OutOfMemory;
+        engine.registry.preregisterWiredInCons(allocator) catch |reg_err| return switch (reg_err) {
+            error.OutOfMemory => JitError.OutOfMemory,
+            error.TagSpaceExhausted => JitError.TagSpaceExhausted,
+        };
 
         try engine.registerRtsSymbols();
 
@@ -196,8 +200,10 @@ pub const JitEngine = struct {
         // Register all new tags into the persistent registry.  The registry
         // is append-only: existing discriminants are never changed, so
         // already-JIT'd code remains valid.
-        self.registry.registerDefsAndBodies(self.allocator, program.defs) catch
-            return JitError.OutOfMemory;
+        self.registry.registerDefsAndBodies(self.allocator, program.defs) catch |err| return switch (err) {
+            error.OutOfMemory => JitError.OutOfMemory,
+            error.TagSpaceExhausted => JitError.TagSpaceExhausted,
+        };
         self.registry.registerFieldTypes(self.allocator, program.field_types) catch
             return JitError.OutOfMemory;
 
@@ -285,8 +291,10 @@ pub const JitEngine = struct {
         //    its own LLVM context, but LLJIT also takes ownership of the
         //    module. Going through IR text decouples the two ownership
         //    domains.
-        self.registry.registerDefsAndBodies(self.allocator, patched_program.defs) catch
-            return JitError.OutOfMemory;
+        self.registry.registerDefsAndBodies(self.allocator, patched_program.defs) catch |err| return switch (err) {
+            error.OutOfMemory => JitError.OutOfMemory,
+            error.TagSpaceExhausted => JitError.TagSpaceExhausted,
+        };
         self.registry.registerFieldTypes(self.allocator, patched_program.field_types) catch
             return JitError.OutOfMemory;
 
@@ -294,8 +302,9 @@ pub const JitEngine = struct {
         defer translator.deinit();
         translator.repl_entry_point = entry_name;
 
-        const ir_text = translator.translateProgram(patched_program) catch {
-            return JitError.TranslationFailed;
+        const ir_text = translator.translateProgram(patched_program) catch |err| return switch (err) {
+            error.TagSpaceExhausted => JitError.TagSpaceExhausted,
+            else => JitError.TranslationFailed,
         };
         defer self.allocator.free(ir_text);
 
@@ -852,4 +861,43 @@ test "formatJitResult: Unit heap node displays as empty string" {
     const result = try formatJitResult(testing.allocator, raw, empty_tags, null);
     defer testing.allocator.free(result);
     try testing.expectEqualStrings("", result);
+}
+
+test "jit engine: addDeclarations and execute map TagSpaceExhausted (#964)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var engine = try JitEngine.init(alloc);
+    defer engine.deinit();
+
+    const cap: usize = @intCast(grin_to_llvm.TagRegistry.fun_limit - grin_to_llvm.TagRegistry.fun_base);
+    for (0..cap) |i| {
+        const tag = @import("../grin/ast.zig").Tag{
+            .tag_type = .Fun,
+            .name = .{ .base = "fill", .unique = .{ .value = 500_000 + i } },
+        };
+        try engine.registry.register(alloc, tag, 0);
+    }
+
+    const one_param = [_]grin_ast.Name{.{ .base = "x", .unique = .{ .value = 600_000 } }};
+    var body = grin_ast.Expr{ .Return = .{ .Lit = .{ .Int = 0 } } };
+    const decl_defs = [_]grin_ast.Def{.{
+        .name = .{ .base = "overflowDecl", .unique = .{ .value = 600_001 } },
+        .params = &one_param,
+        .body = &body,
+    }};
+    const decl_program = grin_ast.Program{ .defs = &decl_defs, .field_types = .{}, .arities = .{} };
+    try testing.expectError(JitError.TagSpaceExhausted, engine.addDeclarations(&decl_program));
+
+    const expr_defs = [_]grin_ast.Def{.{
+        .name = .{ .base = "replExpr__", .unique = .{ .value = 600_002 } },
+        .params = &one_param,
+        .body = &body,
+    }};
+    const expr_program = grin_ast.Program{ .defs = &expr_defs, .field_types = .{}, .arities = .{} };
+    try testing.expectError(JitError.TagSpaceExhausted, engine.execute(&expr_program));
+
+    // Failed registration must leave the registry untouched and full.
+    try testing.expectEqual(@as(u32, @intCast(cap)), engine.registry.fun_tags.count());
 }

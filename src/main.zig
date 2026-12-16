@@ -57,6 +57,9 @@ const htype_mod = rusholme.tc.htype;
 
 pub const VERSION = "0.1.0";
 
+/// Shared user-facing message for tag-space exhaustion in every driver path.
+const tag_space_exhausted_msg = "rhc: tag space exhausted: program uses more tag discriminants than the RTS pointer-mask table supports (limit 0x4000 / 16384)\n";
+
 /// Get the path to the native RTS library baked in at compile time.
 /// Returns the path to librts.a that should be linked into native executables.
 fn getRtsLibPath() []const u8 {
@@ -284,10 +287,10 @@ pub fn main(init: std.process.Init) !void {
             switch (subcommand) {
                 .parse => return cmdParse(allocator, io, file_path),
                 .check => return cmdCheck(allocator, io, file_path),
-                .core  => return cmdCore(allocator, io, file_path),
-                .grin  => return cmdGrin(allocator, io, file_path),
-                .ll    => return cmdLl(allocator, io, file_path),
-                else   => unreachable,
+                .core => return cmdCore(allocator, io, file_path),
+                .grin => return cmdGrin(allocator, io, file_path),
+                .ll => return cmdLl(allocator, io, file_path),
+                else => unreachable,
             }
         },
 
@@ -827,7 +830,11 @@ fn cmdLl(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
         var stderr_buf: [4096]u8 = undefined;
         var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
         const stderr = &stderr_fw.interface;
-        try stderr.print("rhc: LLVM codegen failed: {}\n", .{err});
+        if (err == error.TagSpaceExhausted) {
+            try stderr.print(tag_space_exhausted_msg, .{});
+        } else {
+            try stderr.print("rhc: LLVM codegen failed: {}\n", .{err});
+        }
         try stderr.flush();
         std.process.exit(1);
     };
@@ -1295,7 +1302,10 @@ fn emitNative(
         var stderr_buf: [4096]u8 = undefined;
         var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
         const stderr = &stderr_fw.interface;
-        try stderr.print("rhc: LLVM tag table construction failed: {}\n", .{err});
+        switch (err) {
+            error.TagSpaceExhausted => try stderr.print(tag_space_exhausted_msg, .{}),
+            error.OutOfMemory => try stderr.print("rhc: LLVM tag table construction failed: out of memory\n", .{}),
+        }
         try stderr.flush();
         std.process.exit(1);
     };
@@ -1547,7 +1557,10 @@ fn emitJit(
         var stderr_buf: [4096]u8 = undefined;
         var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
         const stderr = &stderr_fw.interface;
-        try stderr.print("rhc: LLVM tag table construction failed: {}\n", .{err});
+        switch (err) {
+            error.TagSpaceExhausted => try stderr.print(tag_space_exhausted_msg, .{}),
+            error.OutOfMemory => try stderr.print("rhc: LLVM tag table construction failed: out of memory\n", .{}),
+        }
         try stderr.flush();
         std.process.exit(1);
     };
@@ -1728,7 +1741,10 @@ fn emitWasm(
         var stderr_buf: [4096]u8 = undefined;
         var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
         const stderr = &stderr_fw.interface;
-        try stderr.print("rhc: LLVM tag table construction failed: {}\n", .{err});
+        switch (err) {
+            error.TagSpaceExhausted => try stderr.print(tag_space_exhausted_msg, .{}),
+            error.OutOfMemory => try stderr.print("rhc: LLVM tag table construction failed: out of memory\n", .{}),
+        }
         try stderr.flush();
         std.process.exit(1);
     };

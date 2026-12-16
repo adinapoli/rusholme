@@ -282,13 +282,11 @@ inline fn setForwarded(src: *Node, dest: *Node) void {
 // keeps the heap safe in the presence of newly-introduced tags whose
 // backend code has not yet been updated.
 
-/// Maximum supported tag discriminant. User-defined constructor
-/// discriminants start at `0x1000` (4096) and grow sequentially, so the
-/// table must be large enough to cover the program's entire registry.
-/// Sized at 16K slots × 8 bytes = 128 KB resident — covers ~12K user
-/// constructors above the built-in range, more than any realistic
-/// Haskell program; bump if a real program ever hits it.
-pub const MAX_TAG_ID: usize = 16 * 1024;
+/// Maximum supported tag discriminant (exclusive), aliased from
+/// `node.max_tag_id` so the tag registry and the mask table can never
+/// drift apart (#964). User-defined discriminants live in
+/// `[0x1000, MAX_TAG_ID)`. Sized at 16K slots × 8 bytes = 128 KB.
+pub const MAX_TAG_ID: usize = @intCast(nodemod.max_tag_id);
 
 /// Sentinel mask written into a slot the backend never explicitly
 /// registered. The collector reads this as "unknown layout → fall
@@ -306,11 +304,17 @@ pub export var rts_pointer_masks: [MAX_TAG_ID]u64 = [_]u64{UNKNOWN_MASK} ** MAX_
 
 /// Backend-callable setter for a single tag's mask. Called once per
 /// constructor from the LLVM-generated `main` (or REPL entry) before
-/// any user code runs.
+/// any user code runs. An out-of-range tag is a backend bug (the tag
+/// registry and this table share `node.max_tag_id`), so fail loudly
+/// instead of silently dropping the mask (#964).
 pub export fn rts_set_pointer_mask(tag: u64, mask: u64) callconv(.c) void {
-    if (tag < MAX_TAG_ID) {
-        rts_pointer_masks[@intCast(tag)] = mask;
+    if (tag >= MAX_TAG_ID) {
+        std.debug.panic(
+            "Immix: rts_set_pointer_mask tag {d} out of range (limit {d})",
+            .{ tag, MAX_TAG_ID },
+        );
     }
+    rts_pointer_masks[@intCast(tag)] = mask;
 }
 
 /// Look up the mask for `tag`. Returns `UNKNOWN_MASK` for tags the
@@ -2274,6 +2278,20 @@ test "Immix: overflow block is retired and re-classified when exhausted" {
 }
 
 // ── Per-constructor pointer-mask table (#779) ────────────────────────
+
+test "Immix: pointer-mask tag limit matches node tag limit (#964)" {
+    try testing.expectEqual(nodemod.max_tag_id, @as(u64, MAX_TAG_ID));
+    try testing.expectEqual(@as(u64, 16 * 1024), nodemod.max_tag_id);
+
+    // Out-of-range lookups safely report UNKNOWN_MASK; writes panic in
+    // `rts_set_pointer_mask` (panic cannot be caught in-process).
+    try testing.expectEqual(UNKNOWN_MASK, pointerMaskFor(nodemod.max_tag_id));
+
+    resetPointerMasks();
+    defer resetPointerMasks();
+    rts_set_pointer_mask(nodemod.max_tag_id - 1, 0x5);
+    try testing.expectEqual(@as(u64, 0x5), pointerMaskFor(nodemod.max_tag_id - 1));
+}
 
 /// Reset the pointer-mask table to its default `UNKNOWN_MASK` state so
 /// tests that mutate it don't leak into other tests. Tests share the
