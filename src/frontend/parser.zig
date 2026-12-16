@@ -5026,6 +5026,45 @@ fn parseTestModuleFails(allocator: std.mem.Allocator, source: []const u8) !void 
     if (!diags.hasErrors()) return error.ExpectedFailure;
 }
 
+test "module: empty module body at EOF" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator, "module M where");
+    try std.testing.expectEqualStrings("M", mod.module_name);
+    try std.testing.expectEqual(@as(usize, 0), mod.imports.len);
+    try std.testing.expectEqual(@as(usize, 0), mod.declarations.len);
+}
+
+test "module: empty module body with export list and LANGUAGE pragma" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator,
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+    );
+    try std.testing.expectEqualStrings("Prelude", mod.module_name);
+    try std.testing.expect(mod.exports != null);
+    try std.testing.expectEqual(@as(usize, 0), mod.exports.?.len);
+    try std.testing.expect(mod.language_extensions.contains(.NoImplicitPrelude));
+    try std.testing.expectEqual(@as(usize, 0), mod.imports.len);
+    try std.testing.expectEqual(@as(usize, 0), mod.declarations.len);
+}
+
+test "module: empty module body with explicit braces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator, "module M where {}");
+    try std.testing.expectEqualStrings("M", mod.module_name);
+    try std.testing.expectEqual(@as(usize, 0), mod.imports.len);
+    try std.testing.expectEqual(@as(usize, 0), mod.declarations.len);
+}
+
 test "decl: class declaration without context" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

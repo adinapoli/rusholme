@@ -240,6 +240,8 @@ test "should_compile: sc052_minus_in_export" { try testShouldCompile(std.testing
 test "should_compile: sc053_minus_and_plus_in_export" { try testShouldCompile(std.testing.allocator, "sc053_minus_and_plus_in_export"); }
 test "should_compile: sc054_dotted_module_reexport (#822)" { try testShouldCompile(std.testing.allocator, "sc054_dotted_module_reexport"); }
 test "should_compile: sc055_import_tycon_sub (#823)" { try testShouldCompile(std.testing.allocator, "sc055_import_tycon_sub"); }
+test "should_compile: sc056_empty_module_body" { try testShouldCompile(std.testing.allocator, "sc056_empty_module_body"); }
+test "should_compile: sc057_empty_module_where" { try testShouldCompile(std.testing.allocator, "sc057_empty_module_where"); }
 
 // ── should_fail test declarations ─────────────────────────────────────────
 
