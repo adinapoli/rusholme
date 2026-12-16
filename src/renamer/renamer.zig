@@ -64,6 +64,22 @@ pub const SourcePos = span_mod.SourcePos;
 const known_mod = @import("../naming/known.zig");
 const Known = known_mod;
 
+fn filterAllowsValue(filter: ?Known.PreludeFilter, name: []const u8) bool {
+    return if (filter) |f| f.allowsValue(name) else true;
+}
+
+fn filterAllowsType(filter: ?Known.PreludeFilter, name: []const u8) bool {
+    return if (filter) |f| f.allowsType(name) else true;
+}
+
+fn filterAllowsConstructor(filter: ?Known.PreludeFilter, type_name: []const u8, con_name: []const u8) bool {
+    return if (filter) |f| f.allowsConstructor(type_name, con_name) else true;
+}
+
+fn filterAllowsClass(filter: ?Known.PreludeFilter, name: []const u8) bool {
+    return if (filter) |f| f.allowsClass(name) else true;
+}
+
 // ── Scope ──────────────────────────────────────────────────────────────
 
 /// A single scope frame: maps source names to unique `Name` values.
@@ -185,23 +201,44 @@ pub const RenameEnv = struct {
     con_field_order: std.StringHashMapUnmanaged([]const []const u8) = .empty,
     /// Whether integer literals are rewritten into `fromInteger n` (#140).
     ///
-    /// This is only sound when the boot `Prelude` is in scope: the rewrite
-    /// references the wired-in `fromInteger` (a `Num` class method) whose
-    /// *type* comes from `GHC.Base`.  Under `NoImplicitPrelude` the boot
-    /// module is not loaded, so that name would be untyped in the
-    /// typechecker; there we leave the literal monomorphic (`Int`), matching
-    /// pre-#140 behaviour — UNLESS the module itself declares or imports a
-    /// `Num` class (e.g. `GHC.Base`, which *defines* the wired-in
-    /// `Num`/`fromInteger` under `NoImplicitPrelude`).  That visibility
-    /// refinement is #904's enabling change; arbitrary `NoImplicitPrelude`
-    /// modules importing a differently-named `fromInteger` remain out of
-    /// scope — tracked in #912.
+    /// Enabled whenever the implicit Prelude is active (i.e. the module is
+    /// not `NoImplicitPrelude`).  Even if an explicit `import Prelude`
+    /// specification hides or omits `fromInteger`, the rewrite still runs so
+    /// that resolving `fromInteger` through the normal scope emits a
+    /// structured E003 "variable not in scope" diagnostic during literal
+    /// renaming instead of silently treating the literal as a monomorphic
+    /// `Int`.
+    ///
+    /// Under `NoImplicitPrelude` the boot module is not loaded, so the
+    /// literal stays monomorphic (`Int`) — UNLESS the module itself declares
+    /// or imports a `Num` class (e.g. `GHC.Base`, which *defines* the
+    /// wired-in `Num`/`fromInteger` under `NoImplicitPrelude`); that
+    /// visibility refinement is #904's enabling change.  Arbitrary
+    /// `NoImplicitPrelude` modules importing a differently-named
+    /// `fromInteger` remain out of scope — tracked in #912.
     overload_int_literals: bool,
+    /// True when the module carries `{-# LANGUAGE NoImplicitPrelude #-}`
+    /// and has no explicit `import Prelude`. Boot modules in that mode keep
+    /// the wired-in `>>=`/`>>` fallback for do-notation desugaring; all
+    /// other modules resolve those names through the normal scope so import
+    /// specifications are honoured.
+    wired_prelude_fallback: bool,
     /// Set of class type names declared by (or imported into) the module
     /// being renamed.  Consulted only under `NoImplicitPrelude` to decide
     /// whether `overload_int_literals` may flip on: the rewrite needs a
     /// visible `Num` class to type `fromInteger` against (#904).
     visible_class_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Uniques of imported data type constructors seeded for type/class
+    /// resolution only.  They must not resolve as term-level names (e.g.
+    /// `import A (T)` for `data T = T | U`); rejecting them here yields a
+    /// clear E003 instead of a typechecker "renamer bug" E002.
+    type_only_uniques: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Uniques of imported entities that are visible at term level.  Kept
+    /// separate from `type_only_uniques` so multiple import declarations
+    /// union their visibility: re-importing a type via `import A (T)` after
+    /// `import A (T(..))` must not demote a shared type/constructor unique
+    /// back to type-only.
+    term_visible_uniques: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -209,15 +246,34 @@ pub const RenameEnv = struct {
         diags: *DiagnosticCollector,
         no_implicit_prelude: bool,
     ) !RenameEnv {
+        return initWithPreludeFilter(alloc, supply, diags, no_implicit_prelude, null);
+    }
+
+    /// Like `init`, but restricts wired-in Prelude names to those visible
+    /// under `prelude_filter` (derived from the module's implicit/explicit
+    /// `import Prelude` specification).  A `NoImplicitPrelude` module with an
+    /// explicit `import Prelude` receives a filter and has it honoured; a
+    /// bare `NoImplicitPrelude` module passes `null` and keeps the legacy
+    /// wired-in builtin semantics.
+    pub fn initWithPreludeFilter(
+        alloc: std.mem.Allocator,
+        supply: *UniqueSupply,
+        diags: *DiagnosticCollector,
+        no_implicit_prelude: bool,
+        prelude_filter: ?Known.PreludeFilter,
+    ) !RenameEnv {
+        const wired_prelude_fallback = no_implicit_prelude and prelude_filter == null;
         var env = RenameEnv{
             .alloc = alloc,
             .supply = supply,
             .scope = try Scope.init(alloc),
             .diags = diags,
             .overload_int_literals = !no_implicit_prelude,
+            .wired_prelude_fallback = wired_prelude_fallback,
         };
-        try env.populateWiredIn();
-        if (!no_implicit_prelude) try env.populatePreludeFns();
+        errdefer env.deinit();
+        try env.populateWiredIn(prelude_filter);
+        if (!wired_prelude_fallback) try env.populatePreludeFns(prelude_filter);
         return env;
     }
 
@@ -225,6 +281,8 @@ pub const RenameEnv = struct {
         self.scope.deinit();
         self.con_field_order.deinit(self.alloc);
         self.visible_class_names.deinit(self.alloc);
+        self.type_only_uniques.deinit(self.alloc);
+        self.term_visible_uniques.deinit(self.alloc);
     }
 
     /// Enable the `fromInteger` literal rewrite (#140) for a
@@ -259,10 +317,46 @@ pub const RenameEnv = struct {
         return self.supply.freshName(base);
     }
 
+    /// Bind an imported data type constructor's name in the scope for
+    /// type/class resolution, marking its unique as type-only so term uses
+    /// are rejected as unbound.
+    ///
+    /// Multiple import declarations union their visibility, so if this
+    /// unique (or this source name) is already term-visible from an earlier
+    /// import, leave the term binding untouched and do not re-mark it
+    /// type-only.  For `data T = T`, `import A (T(..))` followed by
+    /// `import A (T)` must keep the constructor usable at term level.
+    pub fn bindImportedTypeName(self: *RenameEnv, src_name: []const u8, name: Name) !void {
+        if (self.term_visible_uniques.contains(name.unique.value)) return;
+        if (self.scope.lookup(src_name)) |existing| {
+            if (self.term_visible_uniques.contains(existing.unique.value)) return;
+        }
+        try self.scope.bind(src_name, name);
+        try self.type_only_uniques.put(self.alloc, name.unique.value, {});
+    }
+
+    /// Bind an imported term-level entity (value or class method) in the
+    /// scope and record its unique as term-visible.
+    pub fn bindImportedValue(self: *RenameEnv, src_name: []const u8, name: Name) !void {
+        try self.scope.bind(src_name, name);
+        try self.term_visible_uniques.put(self.alloc, name.unique.value, {});
+        _ = self.type_only_uniques.remove(name.unique.value);
+    }
+
+    /// Bind an imported data constructor's name in the scope for term and
+    /// pattern resolution.  A type and its constructor may share both name
+    /// and unique (e.g. `data T = T`), so binding the constructor must clear
+    /// any type-only marking left by `bindImportedTypeName`.
+    pub fn bindImportedConstructor(self: *RenameEnv, src_name: []const u8, name: Name) !void {
+        try self.bindImportedValue(src_name, name);
+    }
+
     /// Resolve a reference.  Emits `unbound_variable` if not found and
     /// returns a synthetic name so processing can continue.
     pub fn resolve(self: *RenameEnv, src_name: []const u8, span: SourceSpan) !Name {
-        if (self.scope.lookup(src_name)) |n| return n;
+        if (self.scope.lookup(src_name)) |n| {
+            if (!self.type_only_uniques.contains(n.unique.value)) return n;
+        }
         // Emit diagnostic and return a fresh synthetic name.
         const msg = try std.fmt.allocPrint(
             self.alloc,
@@ -287,34 +381,35 @@ pub const RenameEnv = struct {
     /// `RenameEnv.init` is called, so the same built-in gets a different
     /// unique across compilation units.  A stable built-in table (keyed by
     /// a known initial unique range) is tracked in follow-up issue #166.
-    fn populateWiredIn(self: *RenameEnv) !void {
+    fn populateWiredIn(self: *RenameEnv, filter: ?Known.PreludeFilter) !void {
         // Primitive types
-        try self.scope.bind("Int", Known.Type.Int);
-        try self.scope.bind("Integer", Known.Type.Integer);
-        try self.scope.bind("Double", Known.Type.Double);
-        try self.scope.bind("Float", Known.Type.Float);
-        try self.scope.bind("Bool", Known.Type.Bool);
-        try self.scope.bind("Char", Known.Type.Char);
-        try self.scope.bind("String", Known.Type.String);
-        try self.scope.bind("IO", Known.Type.IO);
-        try self.scope.bind("Maybe", Known.Type.Maybe);
-        try self.scope.bind("Either", Known.Type.Either);
+        if (filterAllowsType(filter, "Int")) try self.scope.bind("Int", Known.Type.Int);
+        if (filterAllowsType(filter, "Integer")) try self.scope.bind("Integer", Known.Type.Integer);
+        if (filterAllowsType(filter, "Double")) try self.scope.bind("Double", Known.Type.Double);
+        if (filterAllowsType(filter, "Float")) try self.scope.bind("Float", Known.Type.Float);
+        if (filterAllowsType(filter, "Bool")) try self.scope.bind("Bool", Known.Type.Bool);
+        if (filterAllowsType(filter, "Char")) try self.scope.bind("Char", Known.Type.Char);
+        if (filterAllowsType(filter, "String")) try self.scope.bind("String", Known.Type.String);
+        if (filterAllowsType(filter, "IO")) try self.scope.bind("IO", Known.Type.IO);
+        if (filterAllowsType(filter, "Maybe")) try self.scope.bind("Maybe", Known.Type.Maybe);
+        if (filterAllowsType(filter, "Either")) try self.scope.bind("Either", Known.Type.Either);
         // Note: unified namespace for now, type "[]" and "()" win over constructors
         // if they were different. In M1 we typically only use one at a time
-        // in a given context (type signature vs expression).
+        // in a given context (type signature vs expression).  List and unit
+        // syntax are built-in, so they stay available regardless of imports.
         try self.scope.bind("[]", Known.Type.List);
         try self.scope.bind("()", Known.Type.Unit);
 
         // Data constructors
-        try self.scope.bind("True", Known.Con.True);
-        try self.scope.bind("False", Known.Con.False);
-        try self.scope.bind("Nothing", Known.Con.Nothing);
-        try self.scope.bind("Just", Known.Con.Just);
-        try self.scope.bind("Left", Known.Con.Left);
-        try self.scope.bind("Right", Known.Con.Right);
+        if (filterAllowsConstructor(filter, "Bool", "True")) try self.scope.bind("True", Known.Con.True);
+        if (filterAllowsConstructor(filter, "Bool", "False")) try self.scope.bind("False", Known.Con.False);
+        if (filterAllowsConstructor(filter, "Maybe", "Nothing")) try self.scope.bind("Nothing", Known.Con.Nothing);
+        if (filterAllowsConstructor(filter, "Maybe", "Just")) try self.scope.bind("Just", Known.Con.Just);
+        if (filterAllowsConstructor(filter, "Either", "Left")) try self.scope.bind("Left", Known.Con.Left);
+        if (filterAllowsConstructor(filter, "Either", "Right")) try self.scope.bind("Right", Known.Con.Right);
 
         // Special cases for list/tuple constructors that might be used as identifiers
-        // (though often they are special syntactic forms).
+        // (though often they are special syntactic forms).  Always built in.
         // Since we have a unified namespace, we prefer the data constructor for (:)
         try self.scope.bind("(:)", Known.Con.Cons);
         try self.scope.bind(":", Known.Con.Cons);
@@ -327,51 +422,58 @@ pub const RenameEnv = struct {
         }
 
         // Type classes (stable IDs for dictionary-passing translation)
-        try self.scope.bind("Eq", Known.Class.Eq);
-        try self.scope.bind("Ord", Known.Class.Ord);
-        try self.scope.bind("Show", Known.Class.Show);
-        try self.scope.bind("Read", Known.Class.Read);
-        try self.scope.bind("Num", Known.Class.Num);
-        try self.scope.bind("Enum", Known.Class.Enum);
-        try self.scope.bind("Bounded", Known.Class.Bounded);
-        try self.scope.bind("Monad", Known.Class.Monad);
-        try self.scope.bind("Functor", Known.Class.Functor);
-        try self.scope.bind("Applicative", Known.Class.Applicative);
+        if (filterAllowsClass(filter, "Eq")) try self.scope.bind("Eq", Known.Class.Eq);
+        if (filterAllowsClass(filter, "Ord")) try self.scope.bind("Ord", Known.Class.Ord);
+        if (filterAllowsClass(filter, "Show")) try self.scope.bind("Show", Known.Class.Show);
+        if (filterAllowsClass(filter, "Read")) try self.scope.bind("Read", Known.Class.Read);
+        if (filterAllowsClass(filter, "Num")) try self.scope.bind("Num", Known.Class.Num);
+        if (filterAllowsClass(filter, "Enum")) try self.scope.bind("Enum", Known.Class.Enum);
+        if (filterAllowsClass(filter, "Bounded")) try self.scope.bind("Bounded", Known.Class.Bounded);
+        if (filterAllowsClass(filter, "Monad")) try self.scope.bind("Monad", Known.Class.Monad);
+        if (filterAllowsClass(filter, "Functor")) try self.scope.bind("Functor", Known.Class.Functor);
+        if (filterAllowsClass(filter, "Applicative")) try self.scope.bind("Applicative", Known.Class.Applicative);
 
         // `fromInteger` and `negate` are needed for desugaring: integer
         // literals desugar to `fromInteger n`, and negation (`-x`) desugars
         // to `negate x`.  All other Num methods (abs, signum, …) are plain
         // Prelude functions suppressed by NoImplicitPrelude.
-        try self.scope.bind("fromInteger", Known.Fn.fromInteger);
-        try self.scope.bind("negate", Known.Fn.negate);
+        if (filterAllowsValue(filter, "fromInteger")) try self.scope.bind("fromInteger", Known.Fn.fromInteger);
+        if (filterAllowsValue(filter, "negate")) try self.scope.bind("negate", Known.Fn.negate);
     }
 
     /// Populate the scope with Prelude functions that are suppressed when
     /// the module carries {-# LANGUAGE NoImplicitPrelude #-}.
-    fn populatePreludeFns(self: *RenameEnv) !void {
-        try self.scope.bind("putStrLn", Known.Fn.putStrLn);
-        try self.scope.bind("putStr", Known.Fn.putStr);
-        try self.scope.bind("print", Known.Fn.print);
-        try self.scope.bind("getLine", Known.Fn.getLine);
-        try self.scope.bind("return", Known.Fn.@"return");
-        try self.scope.bind("error", Known.Fn.@"error");
-        try self.scope.bind("undefined", Known.Fn.undefined);
-        try self.scope.bind("head", Known.Fn.head);
-        try self.scope.bind("tail", Known.Fn.tail);
-        try self.scope.bind("null", Known.Fn.null_);
-        try self.scope.bind("length", Known.Fn.length);
-        try self.scope.bind("map", Known.Fn.map);
-        try self.scope.bind("filter", Known.Fn.filter);
-        try self.scope.bind("foldl", Known.Fn.foldl);
-        try self.scope.bind("foldr", Known.Fn.foldr);
-        try self.scope.bind("concat", Known.Fn.concat);
-        try self.scope.bind("zip", Known.Fn.zip);
-        try self.scope.bind("unzip", Known.Fn.unzip);
-        try self.scope.bind("abs", Known.Fn.abs);
-        try self.scope.bind("signum", Known.Fn.signum);
-        try self.scope.bind("show", Known.Fn.show);
-        try self.scope.bind("read", Known.Fn.read);
-        try self.scope.bind("otherwise", Known.Fn.otherwise);
+    fn populatePreludeFns(self: *RenameEnv, filter: ?Known.PreludeFilter) !void {
+        if (filterAllowsValue(filter, "putStrLn")) try self.scope.bind("putStrLn", Known.Fn.putStrLn);
+        if (filterAllowsValue(filter, "putStr")) try self.scope.bind("putStr", Known.Fn.putStr);
+        if (filterAllowsValue(filter, "print")) try self.scope.bind("print", Known.Fn.print);
+        if (filterAllowsValue(filter, "getLine")) try self.scope.bind("getLine", Known.Fn.getLine);
+        if (filterAllowsValue(filter, "return")) try self.scope.bind("return", Known.Fn.@"return");
+        if (filterAllowsValue(filter, "error")) try self.scope.bind("error", Known.Fn.@"error");
+        if (filterAllowsValue(filter, "undefined")) try self.scope.bind("undefined", Known.Fn.undefined);
+        if (filterAllowsValue(filter, "head")) try self.scope.bind("head", Known.Fn.head);
+        if (filterAllowsValue(filter, "tail")) try self.scope.bind("tail", Known.Fn.tail);
+        if (filterAllowsValue(filter, "null")) try self.scope.bind("null", Known.Fn.null_);
+        if (filterAllowsValue(filter, "length")) try self.scope.bind("length", Known.Fn.length);
+        if (filterAllowsValue(filter, "map")) try self.scope.bind("map", Known.Fn.map);
+        if (filterAllowsValue(filter, "filter")) try self.scope.bind("filter", Known.Fn.filter);
+        if (filterAllowsValue(filter, "foldl")) try self.scope.bind("foldl", Known.Fn.foldl);
+        if (filterAllowsValue(filter, "foldr")) try self.scope.bind("foldr", Known.Fn.foldr);
+        if (filterAllowsValue(filter, "concat")) try self.scope.bind("concat", Known.Fn.concat);
+        if (filterAllowsValue(filter, "zip")) try self.scope.bind("zip", Known.Fn.zip);
+        if (filterAllowsValue(filter, "unzip")) try self.scope.bind("unzip", Known.Fn.unzip);
+        if (filterAllowsValue(filter, "abs")) try self.scope.bind("abs", Known.Fn.abs);
+        if (filterAllowsValue(filter, "signum")) try self.scope.bind("signum", Known.Fn.signum);
+        if (filterAllowsValue(filter, "show")) try self.scope.bind("show", Known.Fn.show);
+        if (filterAllowsValue(filter, "read")) try self.scope.bind("read", Known.Fn.read);
+        if (filterAllowsValue(filter, "otherwise")) try self.scope.bind("otherwise", Known.Fn.otherwise);
+        // Do-notation desugaring resolves `>>=`/`>>` through the normal
+        // scope, so bind them here (honouring the Prelude import spec).
+        // Without these, a module compiled without a Prelude interface
+        // (`compileSingle` in a unit test) would report valid `do` blocks
+        // as E003 even though no import spec hid them.
+        if (filterAllowsValue(filter, ">>=")) try self.scope.bind(">>=", Known.Fn.bind);
+        if (filterAllowsValue(filter, ">>")) try self.scope.bind(">>", Known.Fn.then);
     }
 };
 
@@ -413,8 +515,12 @@ pub const RExpr = union(enum) {
     /// `Monad m` evidence so two do-blocks in one module never collide.
     Do: struct {
         stmts: []const RStmt,
-        bind_name: Name,
-        then_name: Name,
+        /// Resolved `>>=` only when Haskell 2010 §3.14 needs it (a
+        /// non-final generator); `null` otherwise.
+        bind_name: ?Name,
+        /// Resolved `>>` only when §3.14 needs it (a non-final
+        /// qualifier/statement); `null` otherwise.
+        then_name: ?Name,
         evidence_unique: Unique,
     },
     Tuple: []const RExpr,
@@ -459,7 +565,6 @@ pub const RPat = union(enum) {
     // constructor patterns during renaming, so there is no `RecPat` node
     // here — see the `.RecPat` arm of `renamePat`.
 };
-
 
 /// A renamed right-hand side.
 pub const RRhs = union(enum) {
@@ -897,7 +1002,7 @@ fn renameDecl(
             const name = env.scope.lookup(fb.name) orelse env.freshName(fb.name);
             var equations = std.ArrayListUnmanaged(RMatch).empty;
             for (fb.equations) |eq| {
-                try equations.append(env.alloc, try renameMatch(eq, env));
+                try equations.append(env.alloc, try renameMatch(eq, env, fb.span));
             }
             break :blk RDecl{ .FunBind = .{
                 .name = name,
@@ -908,7 +1013,7 @@ fn renameDecl(
         .PatBind => |pb| blk: {
             const rpat = try renamePat(pb.pattern, env);
             const rwhere = try renameWhereClause(pb.where_clause, env);
-            const rrhs = try renameRhs(pb.rhs, env);
+            const rrhs = try renameRhs(pb.rhs, env, pb.span);
             break :blk RDecl{ .PatBind = .{
                 .pattern = rpat,
                 .rhs = if (rwhere) |wc| wrapRhsWithLet(env.alloc, rrhs, wc) else rrhs,
@@ -970,7 +1075,7 @@ fn renameDecl(
                 const default_impl: ?[]const RMatch = if (m.default_implementation) |defs| impl_blk: {
                     var renames = std.ArrayListUnmanaged(RMatch).empty;
                     for (defs) |def| {
-                        try renames.append(env.alloc, try renameMatch(def, env));
+                        try renames.append(env.alloc, try renameMatch(def, env, cd.span));
                     }
                     break :impl_blk try renames.toOwnedSlice(env.alloc);
                 } else null;
@@ -1022,7 +1127,7 @@ fn renameDecl(
                 const binding_name = env.scope.lookup(fb.name) orelse env.freshName(fb.name);
                 var reqs = std.ArrayListUnmanaged(RMatch).empty;
                 for (fb.equations) |eq| {
-                    try reqs.append(env.alloc, try renameMatch(eq, env));
+                    try reqs.append(env.alloc, try renameMatch(eq, env, fb.span));
                 }
                 try rbs.append(env.alloc, .{
                     .name = binding_name,
@@ -1120,7 +1225,7 @@ fn decomposeInstanceHead(ty: ast.Type) ?struct { class_name: []const u8, instanc
 
 // ── Match / RHS renaming ───────────────────────────────────────────────
 
-fn renameMatch(match: ast.Match, env: *RenameEnv) RenameError!RMatch {
+fn renameMatch(match: ast.Match, env: *RenameEnv, fallback: SourceSpan) RenameError!RMatch {
     try env.scope.push();
     defer env.scope.pop();
 
@@ -1133,8 +1238,9 @@ fn renameMatch(match: ast.Match, env: *RenameEnv) RenameError!RMatch {
     // We translate  f p = rhs where { decls }  into  f p = let { decls } in rhs
     // so that downstream passes (typechecker, desugarer) handle them as normal
     // let-bindings with no additional machinery.
+    const match_fallback = if (isValidSpan(match.span)) match.span else fallback;
     const rwhere = try renameWhereClause(match.where_clause, env);
-    const rrhs = try renameRhs(match.rhs, env);
+    const rrhs = try renameRhs(match.rhs, env, match_fallback);
 
     return RMatch{
         .patterns = try pats.toOwnedSlice(env.alloc),
@@ -1206,27 +1312,27 @@ fn wrapExprWithLet(alloc: std.mem.Allocator, expr: RExpr, binds: []const RDecl) 
     return RExpr{ .Let = .{ .binds = binds, .body = body } };
 }
 
-fn renameRhs(rhs: ast.Rhs, env: *RenameEnv) RenameError!RRhs {
+fn renameRhs(rhs: ast.Rhs, env: *RenameEnv, fallback: SourceSpan) RenameError!RRhs {
     return switch (rhs) {
-        .UnGuarded => |e| RRhs{ .UnGuarded = try renameExpr(e, env) },
+        .UnGuarded => |e| RRhs{ .UnGuarded = try renameExpr(e, env, fallback) },
         .Guarded => |grhs_list| guarded_blk: {
             var rgrhs = std.ArrayListUnmanaged(RGuardedRhs).empty;
             for (grhs_list) |g| {
                 var guards = std.ArrayListUnmanaged(RGuard).empty;
                 for (g.guards) |guard| {
                     switch (guard) {
-                        .ExprGuard => |ge| try guards.append(env.alloc, .{ .ExprGuard = try renameExpr(ge, env) }),
+                        .ExprGuard => |ge| try guards.append(env.alloc, .{ .ExprGuard = try renameExpr(ge, env, fallback) }),
                         .PatGuard => |pg| {
                             // Pattern guard: pat <- expr
                             // Bindings from the pattern are in scope for subsequent guards
                             try env.scope.push();
                             const rpat = try renamePat(pg.pattern, env);
-                            const rexpr = try renameExpr(pg.expr, env);
+                            const rexpr = try renameExpr(pg.expr, env, fallback);
                             try guards.append(env.alloc, .{ .PatGuard = .{ .pat = rpat, .expr = rexpr } });
                         },
                     }
                 }
-                const g_rhs = try renameExpr(g.rhs, env);
+                const g_rhs = try renameExpr(g.rhs, env, fallback);
                 try rgrhs.append(env.alloc, .{
                     .guards = try guards.toOwnedSlice(env.alloc),
                     .rhs = g_rhs,
@@ -1246,7 +1352,7 @@ fn renameRhs(rhs: ast.Rhs, env: *RenameEnv) RenameError!RRhs {
 
 // ── Expression renaming ────────────────────────────────────────────────
 
-fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
+fn renameExpr(expr: ast.Expr, env: *RenameEnv, fallback: SourceSpan) RenameError!RExpr {
     return switch (expr) {
         .Var => |qn| blk: {
             const n = try env.resolve(qn.name, qn.span);
@@ -1270,6 +1376,8 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
             // Suppressed under `NoImplicitPrelude` (see `overload_int_literals`):
             // there is no boot `Num`/`fromInteger` to type against, so the
             // literal stays a monomorphic `Int` exactly as before #140.
+            // Otherwise `resolve` runs even when an explicit Prelude spec
+            // hid `fromInteger`, producing E003 rather than a silent Int.
             .Int => |iv| blk: {
                 if (!env.overload_int_literals) break :blk RExpr{ .Lit = l };
                 const from_integer = try env.resolve("fromInteger", iv.span);
@@ -1283,16 +1391,16 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
         },
         .App => |a| blk: {
             const fn_r = try env.alloc.create(RExpr);
-            fn_r.* = try renameExpr(a.fn_expr.*, env);
+            fn_r.* = try renameExpr(a.fn_expr.*, env, fallback);
             const arg_r = try env.alloc.create(RExpr);
-            arg_r.* = try renameExpr(a.arg_expr.*, env);
+            arg_r.* = try renameExpr(a.arg_expr.*, env, fallback);
             break :blk RExpr{ .App = .{ .fn_expr = fn_r, .arg_expr = arg_r } };
         },
         .InfixApp => |ia| blk: {
             const left_r = try env.alloc.create(RExpr);
-            left_r.* = try renameExpr(ia.left.*, env);
+            left_r.* = try renameExpr(ia.left.*, env, fallback);
             const right_r = try env.alloc.create(RExpr);
-            right_r.* = try renameExpr(ia.right.*, env);
+            right_r.* = try renameExpr(ia.right.*, env, fallback);
             const op_name = try env.resolve(ia.op.name, ia.op.span);
             break :blk RExpr{ .InfixApp = .{
                 .left = left_r,
@@ -1304,12 +1412,12 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
         .LeftSection => |ls| {
             // (e op)  ≡  \$sec_arg -> e op $sec_arg     (Haskell 2010 §3.5)
             const lam = try buildSectionLambda(env, ls.expr.*, ls.op, .left);
-            return try renameExpr(lam, env);
+            return try renameExpr(lam, env, fallback);
         },
         .RightSection => |rs| {
             // (op e)  ≡  \$sec_arg -> $sec_arg op e     (Haskell 2010 §3.5)
             const lam = try buildSectionLambda(env, rs.expr.*, rs.op, .right);
-            return try renameExpr(lam, env);
+            return try renameExpr(lam, env, fallback);
         },
         .Lambda => |lam| blk: {
             try env.scope.push();
@@ -1320,7 +1428,7 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
                 try collectPatBindersToScope(p, env, &params, &param_spans);
             }
             const body_r = try env.alloc.create(RExpr);
-            body_r.* = try renameExpr(lam.body.*, env);
+            body_r.* = try renameExpr(lam.body.*, env, fallback);
             break :blk RExpr{ .Lambda = .{
                 .params = try params.toOwnedSlice(env.alloc),
                 .param_spans = try param_spans.toOwnedSlice(env.alloc),
@@ -1349,7 +1457,7 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
                 }
             }
             const body_r = try env.alloc.create(RExpr);
-            body_r.* = try renameExpr(let.body.*, env);
+            body_r.* = try renameExpr(let.body.*, env, fallback);
             break :blk RExpr{ .Let = .{
                 .binds = try rdecls.toOwnedSlice(env.alloc),
                 .body = body_r,
@@ -1357,10 +1465,10 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
         },
         .Case => |c| blk: {
             const scr_r = try env.alloc.create(RExpr);
-            scr_r.* = try renameExpr(c.scrutinee.*, env);
+            scr_r.* = try renameExpr(c.scrutinee.*, env, fallback);
             var alts = std.ArrayListUnmanaged(RAlt).empty;
             for (c.alts) |alt| {
-                try alts.append(env.alloc, try renameAlt(alt, env));
+                try alts.append(env.alloc, try renameAlt(alt, env, fallback));
             }
             break :blk RExpr{ .Case = .{
                 .scrutinee = scr_r,
@@ -1377,11 +1485,11 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
             //   ==>
             //   case c of { True -> t; False -> e }
             const cond_r = try env.alloc.create(RExpr);
-            cond_r.* = try renameExpr(i.condition.*, env);
-            const then_r = try renameExpr(i.then_expr.*, env);
-            const else_r = try renameExpr(i.else_expr.*, env);
+            cond_r.* = try renameExpr(i.condition.*, env, fallback);
+            const then_r = try renameExpr(i.then_expr.*, env, fallback);
+            const else_r = try renameExpr(i.else_expr.*, env, fallback);
 
-            const span = i.condition.getSpan();
+            const span = bestExprSpan(i.condition.*, fallback);
 
             // Resolve True/False via the standard `resolve` path so that
             // a missing Bool (e.g. under NoImplicitPrelude) produces a
@@ -1407,16 +1515,44 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
             } };
         },
         .Do => |stmts| blk: {
-            // Resolve the `Monad` methods in the *enclosing* scope, before
-            // the block's own generators shadow anything.
-            const bind_name = env.scope.lookup(">>=") orelse Known.Fn.bind;
-            const then_name = env.scope.lookup(">>") orelse Known.Fn.then;
+            // Haskell 2010 §3.14 only uses `>>=` for a non-final generator
+            // and `>>` for a non-final qualifier/statement.  A single final
+            // statement or a `let` statement needs neither, so resolve only
+            // the operators this block's translation actually mentions.
+            var needs_bind = false;
+            var needs_then = false;
+            for (stmts, 0..) |stmt, i| {
+                if (stmts.len > 0 and i + 1 == stmts.len) continue;
+                switch (stmt) {
+                    .Generator => needs_bind = true,
+                    .Qualifier, .Stmt => needs_then = true,
+                    .LetStmt => {},
+                }
+            }
+
+            // Scan for the first usable statement span, falling back to the
+            // enclosing declaration/statement span for empty containers
+            // (e.g. `do { (); () }`), so diagnostics never carry invalid
+            // file/line positions.
+            const do_span = firstValidStmtSpan(stmts, fallback);
+            const bind_name: ?Name = if (!needs_bind)
+                null
+            else if (env.wired_prelude_fallback)
+                env.scope.lookup(">>=") orelse Known.Fn.bind
+            else
+                try env.resolve(">>=", do_span);
+            const then_name: ?Name = if (!needs_then)
+                null
+            else if (env.wired_prelude_fallback)
+                env.scope.lookup(">>") orelse Known.Fn.then
+            else
+                try env.resolve(">>", do_span);
 
             try env.scope.push();
             defer env.scope.pop();
             var rstmts = std.ArrayListUnmanaged(RStmt).empty;
             for (stmts) |stmt| {
-                try rstmts.append(env.alloc, try renameStmt(stmt, env));
+                try rstmts.append(env.alloc, try renameStmt(stmt, env, do_span));
             }
             break :blk RExpr{ .Do = .{
                 .stmts = try rstmts.toOwnedSlice(env.alloc),
@@ -1427,68 +1563,68 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
         },
         .Tuple => |elems| blk: {
             var relems = std.ArrayListUnmanaged(RExpr).empty;
-            for (elems) |e| try relems.append(env.alloc, try renameExpr(e, env));
+            for (elems) |e| try relems.append(env.alloc, try renameExpr(e, env, fallback));
             break :blk RExpr{ .Tuple = try relems.toOwnedSlice(env.alloc) };
         },
         .List => |elems| blk: {
             var relems = std.ArrayListUnmanaged(RExpr).empty;
-            for (elems) |e| try relems.append(env.alloc, try renameExpr(e, env));
+            for (elems) |e| try relems.append(env.alloc, try renameExpr(e, env, fallback));
             break :blk RExpr{ .List = try relems.toOwnedSlice(env.alloc) };
         },
         .TypeAnn => |ta| blk: {
             const expr_r = try env.alloc.create(RExpr);
-            expr_r.* = try renameExpr(ta.expr.*, env);
+            expr_r.* = try renameExpr(ta.expr.*, env, fallback);
             break :blk RExpr{ .TypeAnn = .{ .expr = expr_r, .type = ta.type } };
         },
         .TypeApp => |ta| blk: {
             const fn_r = try env.alloc.create(RExpr);
-            fn_r.* = try renameExpr(ta.fn_expr.*, env);
+            fn_r.* = try renameExpr(ta.fn_expr.*, env, fallback);
             break :blk RExpr{ .TypeApp = .{ .fn_expr = fn_r, .type = ta.type, .span = ta.span } };
         },
         .Negate => |e| {
             // -e  ≡  negate e   (Haskell 2010 §3.4)
             const e_p = try env.alloc.create(ast.Expr);
             e_p.* = e.*;
-            const span = bestExprSpan(e.*, invalidSpan());
+            const span = bestExprSpan(e.*, fallback);
             const negate_var_p = try env.alloc.create(ast.Expr);
             negate_var_p.* = .{ .Var = .{ .name = "negate", .span = span } };
             const app = ast.Expr{ .App = .{ .fn_expr = negate_var_p, .arg_expr = e_p } };
-            return try renameExpr(app, env);
+            return try renameExpr(app, env, fallback);
         },
         .Paren => |e| blk: {
             const r = try env.alloc.create(RExpr);
-            r.* = try renameExpr(e.*, env);
+            r.* = try renameExpr(e.*, env, fallback);
             break :blk RExpr{ .Paren = r };
         },
         .EnumFrom => |e| blk: {
             const from_r = try env.alloc.create(RExpr);
-            from_r.* = try renameExpr(e.from.*, env);
+            from_r.* = try renameExpr(e.from.*, env, fallback);
             const fn_name = try env.resolve("enumFrom", e.span);
             break :blk RExpr{ .EnumFrom = .{ .from = from_r, .fn_name = fn_name, .span = e.span } };
         },
         .EnumFromThen => |e| blk: {
             const from_r = try env.alloc.create(RExpr);
-            from_r.* = try renameExpr(e.from.*, env);
+            from_r.* = try renameExpr(e.from.*, env, fallback);
             const then_r = try env.alloc.create(RExpr);
-            then_r.* = try renameExpr(e.then.*, env);
+            then_r.* = try renameExpr(e.then.*, env, fallback);
             const fn_name = try env.resolve("enumFromThen", e.span);
             break :blk RExpr{ .EnumFromThen = .{ .from = from_r, .then = then_r, .fn_name = fn_name, .span = e.span } };
         },
         .EnumFromTo => |e| blk: {
             const from_r = try env.alloc.create(RExpr);
-            from_r.* = try renameExpr(e.from.*, env);
+            from_r.* = try renameExpr(e.from.*, env, fallback);
             const to_r = try env.alloc.create(RExpr);
-            to_r.* = try renameExpr(e.to.*, env);
+            to_r.* = try renameExpr(e.to.*, env, fallback);
             const fn_name = try env.resolve("enumFromTo", e.span);
             break :blk RExpr{ .EnumFromTo = .{ .from = from_r, .to = to_r, .fn_name = fn_name, .span = e.span } };
         },
         .EnumFromThenTo => |e| blk: {
             const from_r = try env.alloc.create(RExpr);
-            from_r.* = try renameExpr(e.from.*, env);
+            from_r.* = try renameExpr(e.from.*, env, fallback);
             const then_r = try env.alloc.create(RExpr);
-            then_r.* = try renameExpr(e.then.*, env);
+            then_r.* = try renameExpr(e.then.*, env, fallback);
             const to_r = try env.alloc.create(RExpr);
-            to_r.* = try renameExpr(e.to.*, env);
+            to_r.* = try renameExpr(e.to.*, env, fallback);
             const fn_name = try env.resolve("enumFromThenTo", e.span);
             break :blk RExpr{ .EnumFromThenTo = .{ .from = from_r, .then = then_r, .to = to_r, .fn_name = fn_name, .span = e.span } };
         },
@@ -1568,7 +1704,7 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
             for (field_order) |fname| {
                 const arg_r = try env.alloc.create(RExpr);
                 if (provided.get(fname)) |arg_ast| {
-                    arg_r.* = try renameExpr(arg_ast, env);
+                    arg_r.* = try renameExpr(arg_ast, env, fallback);
                 } else {
                     const msg = try std.fmt.allocPrint(
                         env.alloc,
@@ -1601,7 +1737,7 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
             // type is a runtime error in GHC, which the resulting
             // non-exhaustive case reproduces.
             const rec_r = try env.alloc.create(RExpr);
-            rec_r.* = try renameExpr(ru.expr.*, env);
+            rec_r.* = try renameExpr(ru.expr.*, env, fallback);
 
             if (ru.fields.len == 0) {
                 const msg = try std.fmt.allocPrint(env.alloc, "empty record update", .{});
@@ -1682,7 +1818,7 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
                         .message = msg,
                     });
                 }
-                gop.value_ptr.* = try renameExpr(f.expr, env);
+                gop.value_ptr.* = try renameExpr(f.expr, env, fallback);
             }
 
             // Pattern binders v0..vn and the rebuilt constructor application.
@@ -1715,14 +1851,14 @@ fn renameExpr(expr: ast.Expr, env: *RenameEnv) RenameError!RExpr {
         },
         .Field => |f| blk: {
             const expr_r = try env.alloc.create(RExpr);
-            expr_r.* = try renameExpr(f.expr.*, env);
+            expr_r.* = try renameExpr(f.expr.*, env, fallback);
             break :blk RExpr{ .Field = .{ .expr = expr_r, .field_name = f.field_name, .span = f.span } };
         },
         .ListComp => |lc| {
             // Desugar list comprehensions to `concat`/`map`/`if`/`let` per
             // Haskell 2010 §3.11, then rename the resulting AST.
             const desugared = try desugarListComp(env, lc.expr.*, lc.qualifiers, lc.span);
-            return try renameExpr(desugared, env);
+            return try renameExpr(desugared, env, fallback);
         },
     };
 }
@@ -1867,12 +2003,13 @@ fn patternIsIrrefutable(p: ast.Pattern) bool {
 
 // ── Alt / Stmt renaming ────────────────────────────────────────────────
 
-fn renameAlt(alt: ast.Alt, env: *RenameEnv) RenameError!RAlt {
+fn renameAlt(alt: ast.Alt, env: *RenameEnv, fallback: SourceSpan) RenameError!RAlt {
     try env.scope.push();
     defer env.scope.pop();
     const rpat = try renamePat(alt.pattern, env);
     const rwhere = try renameWhereClause(alt.where_clause, env);
-    const rrhs = try renameRhs(alt.rhs, env);
+    const alt_fallback = if (isValidSpan(alt.span)) alt.span else fallback;
+    const rrhs = try renameRhs(alt.rhs, env, alt_fallback);
     return RAlt{
         .pattern = rpat,
         .rhs = if (rwhere) |wc| wrapRhsWithLet(env.alloc, rrhs, wc) else rrhs,
@@ -1880,15 +2017,15 @@ fn renameAlt(alt: ast.Alt, env: *RenameEnv) RenameError!RAlt {
     };
 }
 
-fn renameStmt(stmt: ast.Stmt, env: *RenameEnv) RenameError!RStmt {
+fn renameStmt(stmt: ast.Stmt, env: *RenameEnv, fallback: SourceSpan) RenameError!RStmt {
     return switch (stmt) {
         .Generator => |g| blk: {
             const rpat = try renamePat(g.pat, env);
-            const rexpr = try renameExpr(g.expr, env);
+            const rexpr = try renameExpr(g.expr, env, fallback);
             break :blk RStmt{ .Generator = .{ .pat = rpat, .expr = rexpr } };
         },
-        .Qualifier => |e| RStmt{ .Qualifier = try renameExpr(e, env) },
-        .Stmt => |e| RStmt{ .Stmt = try renameExpr(e, env) },
+        .Qualifier => |e| RStmt{ .Qualifier = try renameExpr(e, env, fallback) },
+        .Stmt => |e| RStmt{ .Stmt = try renameExpr(e, env, fallback) },
         .LetStmt => |decls| blk: {
             for (decls) |d| {
                 if (d == .FunBind) {
@@ -2161,12 +2298,119 @@ fn collectPatBindersToScope(
 
 // ── Operator section / Negate desugaring helpers ───────────────────────
 
-/// `ast.Expr.getSpan()` panics for container exprs (Do, Tuple, List).
-/// Return a sensible fallback for those cases.
+/// `ast.Expr.getSpan()` panics for span-less container exprs (Do, Tuple,
+/// List). Return the expression's span when it can be derived from its
+/// contents, or `fallback` when it has no valid child span (e.g. `()`/`[]`).
 fn bestExprSpan(e: ast.Expr, fallback: SourceSpan) SourceSpan {
+    return safeExprSpan(e, fallback);
+}
+
+fn declSpan(decl: ast.Decl) SourceSpan {
+    return switch (decl) {
+        .TypeSig => |d| d.span,
+        .FunBind => |d| d.span,
+        .PatBind => |d| d.span,
+        .Type => |d| d.span,
+        .Data => |d| d.span,
+        .Newtype => |d| d.span,
+        .Class => |d| d.span,
+        .Instance => |d| d.span,
+        .Default => |d| d.span,
+        .Deriving => |d| d.span,
+        .Foreign => |d| d.span,
+    };
+}
+
+fn stmtSpan(stmt: ast.Stmt, fallback: SourceSpan) SourceSpan {
+    return switch (stmt) {
+        .Generator => |g| withFallback(
+            mergeSpans(safeExprSpan(g.expr, invalidSpan()), g.pat.getSpan()),
+            fallback,
+        ),
+        .Qualifier => |e| safeExprSpan(e, fallback),
+        .Stmt => |e| safeExprSpan(e, fallback),
+        .LetStmt => |decls| blk: {
+            var span = invalidSpan();
+            for (decls) |d| span = mergeSpans(span, declSpan(d));
+            break :blk withFallback(span, fallback);
+        },
+    };
+}
+
+/// First statement in `stmts` that yields a valid span; otherwise `fallback`.
+fn firstValidStmtSpan(stmts: []const ast.Stmt, fallback: SourceSpan) SourceSpan {
+    for (stmts) |stmt| {
+        const span = stmtSpan(stmt, invalidSpan());
+        if (isValidSpan(span)) return span;
+    }
+    return fallback;
+}
+
+fn withFallback(span: SourceSpan, fallback: SourceSpan) SourceSpan {
+    return if (isValidSpan(span)) span else fallback;
+}
+
+/// Combine two spans, dropping an invalid side rather than merging it into
+/// a malformed span (invalid spans carry line/column 0).  If both are
+/// valid, this is `SourceSpan.merge`.
+fn mergeSpans(a: SourceSpan, b: SourceSpan) SourceSpan {
+    if (!isValidSpan(a)) return b;
+    if (!isValidSpan(b)) return a;
+    return a.merge(b);
+}
+
+fn isValidSpan(span: SourceSpan) bool {
+    return span.start.isValid() and span.end.isValid();
+}
+
+/// Like `ast.Expr.getSpan()`, but derives a span for span-less container
+/// expressions (Do/Tuple/List) from their children instead of panicking or
+/// returning an invalid span.  `fallback` (the enclosing declaration or
+/// statement span) is used only when no child yields a valid span, e.g.
+/// `()` / `[]`.
+fn safeExprSpan(e: ast.Expr, fallback: SourceSpan) SourceSpan {
     return switch (e) {
-        .Do, .Tuple, .List => fallback,
-        else => e.getSpan(),
+        .Var => |q| withFallback(q.span, fallback),
+        .Lit => |l| withFallback(l.getSpan(), fallback),
+        .App => |a| withFallback(mergeSpans(
+            safeExprSpan(a.fn_expr.*, invalidSpan()),
+            safeExprSpan(a.arg_expr.*, invalidSpan()),
+        ), fallback),
+        .InfixApp => |a| withFallback(mergeSpans(
+            safeExprSpan(a.left.*, invalidSpan()),
+            safeExprSpan(a.right.*, invalidSpan()),
+        ), fallback),
+        .LeftSection => |a| withFallback(mergeSpans(safeExprSpan(a.expr.*, invalidSpan()), a.op.span), fallback),
+        .RightSection => |a| withFallback(mergeSpans(a.op.span, safeExprSpan(a.expr.*, invalidSpan())), fallback),
+        .Lambda => |l| safeExprSpan(l.body.*, fallback),
+        .Let => |l| safeExprSpan(l.body.*, fallback),
+        .Case => |c| safeExprSpan(c.scrutinee.*, fallback),
+        .If => |i| withFallback(mergeSpans(
+            safeExprSpan(i.condition.*, invalidSpan()),
+            safeExprSpan(i.else_expr.*, invalidSpan()),
+        ), fallback),
+        .Do => |stmts| firstValidStmtSpan(stmts, fallback),
+        .Tuple => |elems| blk: {
+            var span = invalidSpan();
+            for (elems) |elem| span = mergeSpans(span, safeExprSpan(elem, invalidSpan()));
+            break :blk withFallback(span, fallback);
+        },
+        .List => |elems| blk: {
+            var span = invalidSpan();
+            for (elems) |elem| span = mergeSpans(span, safeExprSpan(elem, invalidSpan()));
+            break :blk withFallback(span, fallback);
+        },
+        .EnumFrom => |x| withFallback(x.span, fallback),
+        .EnumFromThen => |x| withFallback(x.span, fallback),
+        .EnumFromTo => |x| withFallback(x.span, fallback),
+        .EnumFromThenTo => |x| withFallback(x.span, fallback),
+        .ListComp => |x| withFallback(x.span, fallback),
+        .TypeAnn => |a| safeExprSpan(a.expr.*, fallback),
+        .TypeApp => |a| withFallback(mergeSpans(safeExprSpan(a.fn_expr.*, invalidSpan()), a.span), fallback),
+        .Negate, .Paren => |x| safeExprSpan(x.*, fallback),
+        .RecordCon => |r| withFallback(r.con.span, fallback),
+        .RecordUpdate => |r| withFallback(r.span, fallback),
+        .Field => |f| withFallback(f.span, fallback),
     };
 }
 
@@ -2682,32 +2926,32 @@ test "rename #316: duplicate field name across constructors emits error" {
     // Constructor 1: Person { name :: String, age :: Int }
     const con1_fields = [_]ast.FieldDecl{
         .{ .Record = .{ .name = "name", .type = string_ty } },
-        .{ .Record = .{ .name = "age",  .type = int_ty } },
+        .{ .Record = .{ .name = "age", .type = int_ty } },
     };
     const con1 = ast.ConDecl{
-        .name   = "Person",
+        .name = "Person",
         .fields = &con1_fields,
-        .span   = testSpan(),
+        .span = testSpan(),
     };
 
     // Constructor 2: Address { name :: String, street :: String }
     // 'name' is duplicated from constructor 1.
     const con2_fields = [_]ast.FieldDecl{
-        .{ .Record = .{ .name = "name",   .type = string_ty } },
+        .{ .Record = .{ .name = "name", .type = string_ty } },
         .{ .Record = .{ .name = "street", .type = string_ty } },
     };
     const con2 = ast.ConDecl{
-        .name   = "Address",
+        .name = "Address",
         .fields = &con2_fields,
-        .span   = testSpan(),
+        .span = testSpan(),
     };
 
     const data_decl = ast.Decl{ .Data = .{
-        .name         = "Person",
-        .tyvars       = &.{},
+        .name = "Person",
+        .tyvars = &.{},
         .constructors = &.{ con1, con2 },
-        .deriving     = &.{},
-        .span         = testSpan(),
+        .deriving = &.{},
+        .span = testSpan(),
     } };
 
     const module = makeModule(&.{data_decl});
@@ -2740,27 +2984,27 @@ test "rename #316: unique field names across constructors does not error" {
         .{ .Record = .{ .name = "radius", .type = int_ty } },
     };
     const con1 = ast.ConDecl{
-        .name   = "Circle",
+        .name = "Circle",
         .fields = &con1_fields,
-        .span   = testSpan(),
+        .span = testSpan(),
     };
 
     const con2_fields = [_]ast.FieldDecl{
-        .{ .Record = .{ .name = "width",  .type = int_ty } },
+        .{ .Record = .{ .name = "width", .type = int_ty } },
         .{ .Record = .{ .name = "height", .type = int_ty } },
     };
     const con2 = ast.ConDecl{
-        .name   = "Rect",
+        .name = "Rect",
         .fields = &con2_fields,
-        .span   = testSpan(),
+        .span = testSpan(),
     };
 
     const data_decl = ast.Decl{ .Data = .{
-        .name         = "Shape",
-        .tyvars       = &.{},
+        .name = "Shape",
+        .tyvars = &.{},
         .constructors = &.{ con1, con2 },
-        .deriving     = &.{},
-        .span         = testSpan(),
+        .deriving = &.{},
+        .span = testSpan(),
     } };
 
     const module = makeModule(&.{data_decl});
@@ -2791,17 +3035,17 @@ test "rename #316: repeated field within the same constructor emits error" {
         .{ .Record = .{ .name = "x", .type = int_ty } },
     };
     const con = ast.ConDecl{
-        .name   = "Bad",
+        .name = "Bad",
         .fields = &con_fields,
-        .span   = testSpan(),
+        .span = testSpan(),
     };
 
     const data_decl = ast.Decl{ .Data = .{
-        .name         = "Bad",
-        .tyvars       = &.{},
+        .name = "Bad",
+        .tyvars = &.{},
         .constructors = &.{con},
-        .deriving     = &.{},
-        .span         = testSpan(),
+        .deriving = &.{},
+        .span = testSpan(),
     } };
 
     const module = makeModule(&.{data_decl});
@@ -2873,10 +3117,10 @@ test "rename #660: second class method resolves correctly after first class with
     const pat_x = testPatternVar("x");
     const pat_y = testPatternVar("y");
     const default_match = ast.Match{
-        .patterns     = &.{ pat_x, pat_y },
-        .rhs          = .{ .UnGuarded = app_outer },
+        .patterns = &.{ pat_x, pat_y },
+        .rhs = .{ .UnGuarded = app_outer },
         .where_clause = null,
-        .span         = testSpan(),
+        .span = testSpan(),
     };
 
     // Build a simple Bool type for use in method signatures.
@@ -2895,40 +3139,40 @@ test "rename #660: second class method resolves correctly after first class with
     // class MyEq a where { myEq :: a -> a -> Bool; myNeq :: a -> a -> Bool; myNeq x y = myEq x y }
     const methods_eq = [_]ast.ClassMethod{
         .{
-            .name                   = "myEq",
-            .type                   = arr_a_a_bool,
+            .name = "myEq",
+            .type = arr_a_a_bool,
             .default_implementation = null,
         },
         .{
-            .name                   = "myNeq",
-            .type                   = arr_a_a_bool,
+            .name = "myNeq",
+            .type = arr_a_a_bool,
             .default_implementation = &.{default_match},
         },
     };
     const class_eq = ast.Decl{ .Class = .{
-        .context    = null,
+        .context = null,
         .class_name = "MyEq",
-        .tyvars     = &.{"a"},
-        .fundeps    = &.{},
-        .methods    = &methods_eq,
-        .span       = testSpan(),
+        .tyvars = &.{"a"},
+        .fundeps = &.{},
+        .methods = &methods_eq,
+        .span = testSpan(),
     } };
 
     // class MyShow a where { myShow :: a -> String }
     const methods_show = [_]ast.ClassMethod{
         .{
-            .name                   = "myShow",
-            .type                   = a_to_string,
+            .name = "myShow",
+            .type = a_to_string,
             .default_implementation = null,
         },
     };
     const class_show = ast.Decl{ .Class = .{
-        .context    = null,
+        .context = null,
         .class_name = "MyShow",
-        .tyvars     = &.{"a"},
-        .fundeps    = &.{},
-        .methods    = &methods_show,
-        .span       = testSpan(),
+        .tyvars = &.{"a"},
+        .fundeps = &.{},
+        .methods = &methods_show,
+        .span = testSpan(),
     } };
 
     const module = makeModule(&.{ class_eq, class_show });
@@ -3191,4 +3435,44 @@ test "rename #904: imported Num class enables the literal rewrite" {
     // interface (seedRenamerFromIface).
     try env.visible_class_names.put(alloc, "Num", {});
     try testing.expect(env.hasVisibleNumClass(&.{}));
+}
+
+test "rename #823: type-only and term visibility union across imports" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var supply = UniqueSupply{};
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    var env = try RenameEnv.init(alloc, &supply, &diags, true);
+    defer env.deinit();
+
+    // `import A (T)` binds T as type-only; resolving it as a term errors.
+    const shared = Name{ .base = "T", .unique = .{ .value = 200 } };
+    try env.bindImportedTypeName("T", shared);
+    _ = try env.resolve("T", testSpan());
+    try testing.expectEqual(@as(usize, 1), diags.errorCount());
+
+    // A later `import A (T(..))` binds the shared type/constructor unique as
+    // a term; it clears the type-only marking.
+    try env.bindImportedConstructor("T", shared);
+    const constructor_resolved = try env.resolve("T", testSpan());
+    try testing.expect(constructor_resolved.eql(shared));
+    try testing.expectEqual(@as(usize, 1), diags.errorCount());
+
+    // Re-importing `T` as a type-only entity must not demote the unique
+    // that is already term-visible.
+    try env.bindImportedTypeName("T", shared);
+    const after_type_reimport = try env.resolve("T", testSpan());
+    try testing.expect(after_type_reimport.eql(shared));
+    try testing.expectEqual(@as(usize, 1), diags.errorCount());
+
+    // The same union holds in the reverse order for a distinct name.
+    const other = Name{ .base = "U", .unique = .{ .value = 201 } };
+    try env.bindImportedConstructor("U", other);
+    try env.bindImportedTypeName("U", other);
+    const other_resolved = try env.resolve("U", testSpan());
+    try testing.expect(other_resolved.eql(other));
+    try testing.expectEqual(@as(usize, 1), diags.errorCount());
 }

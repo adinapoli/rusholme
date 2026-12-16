@@ -624,3 +624,7 @@ test "e2e: e2e_976_div_zero_lazy (#976)" {
 test "e2e: e2e_976_div_zero_runtime -O0 (#976)" {
     try testE2eOpt(std.testing.allocator, "e2e_976_div_zero_runtime", "-O0");
 }
+
+test "e2e: e2e_823_do_blocks (#823)" {
+    try testE2e(std.testing.allocator, "e2e_823_do_blocks");
+}

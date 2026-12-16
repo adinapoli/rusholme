@@ -1981,7 +1981,9 @@ fn htypeHeadName(ty: htype_mod.HType) []const u8 {
 ///
 /// Each is a fully-formed Core expression: for a dictionary-dispatched monad
 /// it is the class-method selector already applied to its `Monad` dictionary,
-/// so the caller only has to supply the action and the continuation.
+/// so the caller only has to supply the action and the continuation.  An
+/// operator the block's §3.14 translation does not use is `null` at the
+/// renamer level and gets an unused structural placeholder here.
 const DoMonadOps = struct {
     bind: *const ast_mod.Expr,
     then: *const ast_mod.Expr,
@@ -2014,48 +2016,73 @@ fn doEvidenceSpan() SourceSpan {
 /// tracked in: https://github.com/adinapoli/rusholme/issues/941
 fn resolveDoMonadOps(
     ctx: *DesugarCtx,
-    bind_name: Name,
-    then_name: Name,
+    bind_name: ?Name,
+    then_name: ?Name,
     evidence_unique: naming_mod.Unique,
 ) std.mem.Allocator.Error!DoMonadOps {
+    return .{
+        .bind = try resolveDoMonadOp(ctx, bind_name, Known.Fn.bind, evidence_unique),
+        .then = try resolveDoMonadOp(ctx, then_name, Known.Fn.then, evidence_unique),
+    };
+}
+
+/// Resolve one do-notation operator independently: `null` (not needed by
+/// the block's translation) and the wired-in fallback yield the structural
+/// placeholder; a resolved zero-constraint operator emits its own `Var`; a
+/// solved non-`IO` monad dictionary produces `method dict`.
+fn resolveDoMonadOp(
+    ctx: *DesugarCtx,
+    maybe_name: ?Name,
+    structural_name: Name,
+    evidence_unique: naming_mod.Unique,
+) std.mem.Allocator.Error!*const ast_mod.Expr {
     const alloc = ctx.alloc;
     const dummy_ty = ast_mod.CoreType{ .TyVar = Name{ .base = "_t", .unique = .{ .value = 0 } } };
 
-    const structural = struct {
-        fn build(a: std.mem.Allocator, dt: ast_mod.CoreType) std.mem.Allocator.Error!DoMonadOps {
-            const b = try a.create(ast_mod.Expr);
-            b.* = .{ .Var = .{ .name = Known.Fn.bind, .ty = dt, .span = syntheticSpan() } };
-            const t = try a.create(ast_mod.Expr);
-            t.* = .{ .Var = .{ .name = Known.Fn.then, .ty = dt, .span = syntheticSpan() } };
-            return .{ .bind = b, .then = t };
+    // `null` means the block's §3.14 translation never mentions this
+    // operator and the placeholder is discarded by `desugarExpr`.
+    const name = maybe_name orelse return varExpr(alloc, structural_name, dummy_ty);
+
+    if (ctx.types.schemes.get(name.unique)) |scheme| {
+        // A zero-constraint scheme is an ordinary resolved function, e.g. a
+        // user operator shadowing Prelude's `>>`/`>>=`.  Emit it under its
+        // own name rather than replacing it with the wired structural one.
+        if (scheme.constraints.len == 0)
+            return varExpr(alloc, name, try schemeToCore(alloc, scheme));
+
+        const evidences = try findEvidenceForVar(ctx, evidence_unique.value, doEvidenceSpan(), scheme);
+        if (evidences.len != 1) return varExpr(alloc, structural_name, dummy_ty);
+        const ev = evidences[0];
+
+        // `IO` keeps the structural lowering.
+        switch (ev.*) {
+            .instance => |inst| {
+                if (std.mem.eql(u8, htypeHeadName(inst.head_ty), "IO"))
+                    return varExpr(alloc, structural_name, dummy_ty);
+            },
+            else => {},
         }
-    }.build;
 
-    const bind_scheme = ctx.types.schemes.get(bind_name.unique) orelse
-        return structural(alloc, dummy_ty);
-    const then_scheme = ctx.types.schemes.get(then_name.unique) orelse
-        return structural(alloc, dummy_ty);
-
-    const evidences = try findEvidenceForVar(ctx, evidence_unique.value, doEvidenceSpan(), bind_scheme);
-    if (evidences.len != 1) return structural(alloc, dummy_ty);
-    const ev = evidences[0];
-
-    // `IO` keeps the structural lowering.
-    switch (ev.*) {
-        .instance => |inst| {
-            if (std.mem.eql(u8, htypeHeadName(inst.head_ty), "IO"))
-                return structural(alloc, dummy_ty);
-        },
-        else => {},
+        const dict = try buildDictExpr(ctx, ev, doEvidenceSpan());
+        return try applyDict(ctx, name, scheme, dict);
     }
 
-    const bind_dict = try buildDictExpr(ctx, ev, doEvidenceSpan());
-    const then_dict = try buildDictExpr(ctx, ev, doEvidenceSpan());
+    // A `let`-bound operator has only a monomorphic `local_binders` entry
+    // (unconstrained local schemes are not copied into `ModuleTypes.schemes`).
+    if (ctx.types.local_binders.get(name.unique)) |ty_ptr| {
+        return varExpr(alloc, name, try htypeToCore(alloc, ty_ptr));
+    }
 
-    return .{
-        .bind = try applyDict(ctx, bind_name, bind_scheme, bind_dict),
-        .then = try applyDict(ctx, then_name, then_scheme, then_dict),
-    };
+    // No scheme: the wired-in `Known.Fn.bind`/`then` fallback (boot modules
+    // or Prelude-less compilation) keeps its structural lowering.
+    return varExpr(alloc, structural_name, dummy_ty);
+}
+
+/// Build a Core variable expression with a synthetic span.
+fn varExpr(alloc: std.mem.Allocator, name: Name, ty: ast_mod.CoreType) std.mem.Allocator.Error!*const ast_mod.Expr {
+    const node = try alloc.create(ast_mod.Expr);
+    node.* = .{ .Var = .{ .name = name, .ty = ty, .span = syntheticSpan() } };
+    return node;
 }
 
 /// Build `Var(method) dict` — a class-method selector saturated with its
@@ -2594,7 +2621,6 @@ pub fn desugarExpr(ctx: *DesugarCtx, expr: renamer_mod.RExpr) std.mem.Allocator.
                     }
                     return @constCast(current);
                 }
-
             } else {
                 std.debug.panic("Variable {s} (id {d}) not found in type definitions", .{ v.name.base, v.name.unique.value });
             }
@@ -5256,4 +5282,78 @@ test "registerRhsBinders: let-bound name in an untyped body is registered (#713)
 
     const result = try desugarExpr(&ctx, let_expr);
     try testing.expect(result.* == .Let);
+}
+
+test "desugarExpr: #823 resolved local do operator keeps its own name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var types = infer_mod.ModuleTypes{
+        .schemes = .{},
+        .local_binders = .{},
+        .class_env = infer_mod.ClassEnv.init(alloc),
+    };
+    defer types.deinit(alloc);
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+    var u_supply = naming_mod.UniqueSupply{};
+    var ctx = makeCtx(alloc, &types, &diags, &u_supply);
+
+    // A local (>>) with a zero-constraint scheme `Int -> Int -> Int`.
+    const int_ty = htype_mod.HType{ .Con = .{ .name = Known.Type.Int, .args = &.{} } };
+    const int_left = try alloc.create(htype_mod.HType);
+    int_left.* = int_ty;
+    const int_right = try alloc.create(htype_mod.HType);
+    int_right.* = int_ty;
+    const int_res = try alloc.create(htype_mod.HType);
+    int_res.* = int_ty;
+    const partial = try alloc.create(htype_mod.HType);
+    partial.* = .{ .Fun = .{ .arg = int_right, .res = int_res } };
+    const fun_ty = htype_mod.HType{ .Fun = .{ .arg = int_left, .res = partial } };
+
+    const default_stmts = [_]renamer_mod.RStmt{
+        .{ .Stmt = .{ .Lit = .{ .Int = .{ .value = 1, .span = syntheticSpan() } } } },
+        .{ .Stmt = .{ .Lit = .{ .Int = .{ .value = 2, .span = syntheticSpan() } } } },
+    };
+
+    const local_then = testName(">>", 19510);
+    try types.schemes.put(alloc, local_then.unique, .{
+        .binders = &.{},
+        .constraints = &.{},
+        .body = fun_ty,
+    });
+    const do_expr = renamer_mod.RExpr{ .Do = .{
+        .stmts = &default_stmts,
+        .bind_name = null,
+        .then_name = local_then,
+        .evidence_unique = testName("doShadowed", 19511).unique,
+    } };
+    const core = try desugarExpr(&ctx, do_expr);
+    // ((>>) 1) 2 using the resolved local name, not Known.Fn.then.
+    try testing.expect(core.* == .App);
+    const inner_app = core.App.fn_expr.*;
+    try testing.expect(inner_app == .App);
+    const then_var = inner_app.App.fn_expr.*;
+    try testing.expect(then_var == .Var);
+    try testing.expectEqual(@as(u64, local_then.unique.value), then_var.Var.name.unique.value);
+
+    // A let-bound operator without a scheme lives only in `local_binders`.
+    const let_then = testName(">>", 19512);
+    const fun_ptr = try alloc.create(htype_mod.HType);
+    fun_ptr.* = fun_ty;
+    try types.local_binders.put(alloc, let_then.unique, fun_ptr);
+    const let_do = renamer_mod.RExpr{ .Do = .{
+        .stmts = &default_stmts,
+        .bind_name = null,
+        .then_name = let_then,
+        .evidence_unique = testName("doLetShadowed", 19513).unique,
+    } };
+    const let_core = try desugarExpr(&ctx, let_do);
+    try testing.expect(let_core.* == .App);
+    const let_inner = let_core.App.fn_expr.*;
+    try testing.expect(let_inner == .App);
+    const let_var = let_inner.App.fn_expr.*;
+    try testing.expect(let_var == .Var);
+    try testing.expectEqual(@as(u64, let_then.unique.value), let_var.Var.name.unique.value);
 }

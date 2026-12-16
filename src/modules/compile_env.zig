@@ -49,6 +49,7 @@
 
 const std = @import("std");
 
+const known_mod = @import("../naming/known.zig");
 const naming_mod = @import("../naming/unique.zig");
 const diag_mod = @import("../diagnostics/diagnostic.zig");
 const span_mod = @import("../diagnostics/span.zig");
@@ -65,6 +66,7 @@ const class_env_mod = @import("../typechecker/class_env.zig");
 const desugar_mod = @import("../core/desugar.zig");
 const core_ast = @import("../core/ast.zig");
 const mod_iface = @import("mod_iface.zig");
+const import_filter_mod = @import("import_filter.zig");
 const module_graph = @import("module_graph.zig");
 
 pub const UniqueSupply = naming_mod.UniqueSupply;
@@ -100,6 +102,19 @@ pub const CompileEnv = struct {
     /// into a single whole-program `CoreProgram` for lambda lifting and
     /// GRIN translation.
     programs: std.StringHashMapUnmanaged(CoreProgram),
+
+    /// Map: module name → inferred type schemes for that module.
+    ///
+    /// Retained for the CLI's `check` / `ll` front-ends, which report
+    /// per-binding inferred types after compiling against the full
+    /// boot stack.
+    module_types: std.StringHashMapUnmanaged(infer_mod.ModuleTypes),
+
+    /// Map: module name → renamed AST (declarations with resolved uniques).
+    ///
+    /// Retained alongside `module_types` so `rhc check` can print the
+    /// user module's bindings in source order.
+    renamed_modules: std.StringHashMapUnmanaged(renamer_mod.RenamedModule),
 
     /// Map: module name → pre-parsed AST module.
     ///
@@ -180,6 +195,8 @@ pub const CompileEnv = struct {
             .alloc = alloc,
             .ifaces = .{},
             .programs = .{},
+            .module_types = .{},
+            .renamed_modules = .{},
             .parsed_modules = .{},
             .parse_diags = .{},
             .u_supply = .{},
@@ -195,6 +212,12 @@ pub const CompileEnv = struct {
     pub fn deinit(self: *CompileEnv) void {
         self.ifaces.deinit(self.alloc);
         self.programs.deinit(self.alloc);
+        {
+            var mt_it = self.module_types.valueIterator();
+            while (mt_it.next()) |mt| mt.deinit(self.alloc);
+            self.module_types.deinit(self.alloc);
+        }
+        self.renamed_modules.deinit(self.alloc);
         self.parsed_modules.deinit(self.alloc);
         {
             var pd_iter = self.parse_diags.valueIterator();
@@ -308,35 +331,52 @@ pub const CompileEnv = struct {
     }
 
     /// Seed a `RenameEnv` with exported names only from modules that the
-    /// current module imports.  This respects `NoImplicitPrelude` — if a
-    /// module doesn't import Prelude, Prelude's names are not seeded.
+    /// current module imports, filtered by each import declaration's
+    /// specification (Haskell 2010 §5.3.1: explicit lists and `hiding`
+    /// lists).  This also respects `NoImplicitPrelude` — if a module doesn't
+    /// import Prelude, Prelude's names are not seeded.
     pub fn seedRenamerFromImports(
         self: *const CompileEnv,
         env: *renamer_mod.RenameEnv,
         imports: []const ast_mod.ImportDecl,
     ) std.mem.Allocator.Error!void {
         for (imports) |imp| {
-            const iface = self.ifaces.get(imp.module_name) orelse continue;
-            try seedRenamerFromIface(env, iface);
+            // Qualified imports do not bring names into the unqualified
+            // scope; qualified name resolution is not implemented yet.
+            // tracked in: https://github.com/adinapoli/rusholme/issues/990
+            if (imp.qualified) continue;
+            const iface = self.ifaces.getPtr(imp.module_name) orelse continue;
+            const filter = import_filter_mod.ImportFilter.init(iface, imp);
+            try seedRenamerFromIface(env, iface, filter);
         }
     }
 
     /// Seed a `TyEnv` with type schemes only from modules that the current
-    /// module imports.
+    /// module imports, filtered by each import declaration's specification
+    /// (Haskell 2010 §5.3.1: explicit lists and `hiding` lists).
     pub fn seedTyEnvFromImports(
         self: *const CompileEnv,
         ty_env: *env_mod.TyEnv,
         imports: []const ast_mod.ImportDecl,
     ) std.mem.Allocator.Error!void {
         for (imports) |imp| {
-            const iface = self.ifaces.get(imp.module_name) orelse continue;
-            try seedTyEnvFromIface(ty_env, iface);
+            // same qualified-import limitation as seedRenamerFromImports
+            // tracked in: https://github.com/adinapoli/rusholme/issues/990
+            if (imp.qualified) continue;
+            const iface = self.ifaces.getPtr(imp.module_name) orelse continue;
+            const filter = import_filter_mod.ImportFilter.init(iface, imp);
+            try seedTyEnvFromIface(ty_env, iface, filter);
         }
     }
 
     /// Seed a `ClassEnv` with class declarations and instances from modules
     /// that the current module imports.  This allows the typechecker to
     /// resolve class constraints for imported type classes (e.g. `Show`).
+    ///
+    /// Intentionally NOT filtered by import specifications: instances are
+    /// transitively visible in Haskell 2010 and are not named by import
+    /// lists, and imported schemes may mention classes not themselves
+    /// imported.
     pub fn seedClassEnvFromImports(
         self: *const CompileEnv,
         class_env: *ClassEnv,
@@ -351,6 +391,10 @@ pub const CompileEnv = struct {
     /// Collect dictionary name mappings from all modules that the current
     /// module imports into a single merged map.  This allows the desugarer
     /// to resolve dictionary evidence for imported instances.
+    ///
+    /// Intentionally NOT filtered by import specifications, for the same
+    /// reason as `seedClassEnvFromImports`: instance evidence is globally and
+    /// transitively visible rather than named by import lists.
     pub fn collectDictNamesFromImports(
         self: *const CompileEnv,
         alloc: std.mem.Allocator,
@@ -378,6 +422,10 @@ pub const CompileEnv = struct {
     /// (`Show Ordering`, `Bounded Ordering`, …) appear missing.  Builtin types
     /// (`Int`, `Bool`, `Char`, `Maybe`, …) escape this because they are
     /// special-cased in `knownTypeByName`.
+    ///
+    /// NOTE: import-spec visibility for type/class names appearing in type
+    /// signatures is not yet diagnosed; tracked in
+    /// https://github.com/adinapoli/rusholme/issues/992.
     pub fn collectTypeConNamesFromImports(
         self: *const CompileEnv,
         alloc: std.mem.Allocator,
@@ -385,8 +433,11 @@ pub const CompileEnv = struct {
     ) std.mem.Allocator.Error!infer_mod.TypeConNames {
         var merged: infer_mod.TypeConNames = .empty;
         for (imports) |imp| {
-            const iface = self.ifaces.get(imp.module_name) orelse continue;
+            if (imp.qualified) continue;
+            const iface = self.ifaces.getPtr(imp.module_name) orelse continue;
+            const filter = import_filter_mod.ImportFilter.init(iface, imp);
             for (iface.data_decls) |dd| {
+                if (!filter.allowsType(dd.name)) continue;
                 // First binding wins; current module's own decls override
                 // later inside `inferModule`.
                 if (!merged.contains(dd.name)) {
@@ -400,30 +451,36 @@ pub const CompileEnv = struct {
         return merged;
     }
 
-    /// Seed a `RenameEnv` from a single module interface.
+    /// Seed a `RenameEnv` from a single module interface, respecting the
+    /// import specification whose visibility decisions `filter` encodes.
     fn seedRenamerFromIface(
         env: *renamer_mod.RenameEnv,
-        iface: ModIface,
+        iface: *const ModIface,
+        filter: import_filter_mod.ImportFilter,
     ) std.mem.Allocator.Error!void {
         for (iface.values) |ev| {
+            if (!filter.allowsValue(ev.name)) continue;
             const name = Name{
                 .base = ev.name,
                 .unique = .{ .value = ev.unique },
             };
-            try env.scope.bind(ev.name, name);
+            try env.bindImportedValue(ev.name, name);
         }
         for (iface.data_decls) |dd| {
-            const ty_name = Name{
-                .base = dd.name,
-                .unique = .{ .value = dd.unique },
-            };
-            try env.scope.bind(dd.name, ty_name);
+            if (filter.allowsType(dd.name)) {
+                const ty_name = Name{
+                    .base = dd.name,
+                    .unique = .{ .value = dd.unique },
+                };
+                try env.bindImportedTypeName(dd.name, ty_name);
+            }
             for (dd.constructors) |con| {
+                if (!filter.allowsConstructor(dd.name, con.name)) continue;
                 const con_name = Name{
                     .base = con.name,
                     .unique = .{ .value = con.unique },
                 };
-                try env.scope.bind(con.name, con_name);
+                try env.bindImportedConstructor(con.name, con_name);
             }
         }
         // Seed class method names so that derived instance bindings resolve
@@ -436,23 +493,29 @@ pub const CompileEnv = struct {
             // Record imported class names so the renamer can detect a
             // visible `Num` under `NoImplicitPrelude` and enable the
             // `fromInteger` literal rewrite (#904).
-            try env.visible_class_names.put(env.alloc, ci.name.base, {});
+            if (filter.allowsClass(ci.name.base)) {
+                try env.visible_class_names.put(env.alloc, ci.name.base, {});
+            }
             for (ci.methods) |m| {
+                if (!filter.allowsMethod(ci.name.base, m.name.base)) continue;
                 const method_name = Name{
                     .base = m.name.base,
                     .unique = .{ .value = m.name.unique },
                 };
-                try env.scope.bind(m.name.base, method_name);
+                try env.bindImportedValue(m.name.base, method_name);
             }
         }
     }
 
-    /// Seed a `TyEnv` from a single module interface.
+    /// Seed a `TyEnv` from a single module interface, respecting the import
+    /// specification whose visibility decisions `filter` encodes.
     fn seedTyEnvFromIface(
         ty_env: *env_mod.TyEnv,
-        iface: ModIface,
+        iface: *const ModIface,
+        filter: import_filter_mod.ImportFilter,
     ) std.mem.Allocator.Error!void {
         for (iface.values) |ev| {
+            if (!filter.allowsValue(ev.name)) continue;
             const name = Name{
                 .base = ev.name,
                 .unique = .{ .value = ev.unique },
@@ -464,6 +527,7 @@ pub const CompileEnv = struct {
         }
         for (iface.data_decls) |dd| {
             for (dd.constructors) |con| {
+                if (!filter.allowsConstructor(dd.name, con.name)) continue;
                 const con_name = Name{
                     .base = con.name,
                     .unique = .{ .value = con.unique },
@@ -548,7 +612,32 @@ pub const CompileEnv = struct {
 
         // ── Rename ───────────────────────────────────────────────────────
         const no_implicit_prelude = parsed.language_extensions.contains(.NoImplicitPrelude);
-        var rename_env = try renamer_mod.RenameEnv.init(self.alloc, &self.u_supply, &self.diags, no_implicit_prelude);
+        // Wired-in Prelude names (populateWiredIn/populatePreludeFns and the
+        // TyEnv counterpart) must honour the module's effective Prelude
+        // import specification just like iface-seeded entities do; otherwise
+        // `import Prelude hiding (putStrLn)` / `import Prelude ()` leak
+        // names through the wired-in tables (#823).
+        var prelude_visibility = import_filter_mod.PreludeVisibility.init(
+            self.ifaces.getPtr("Prelude"),
+            module.imports,
+        );
+        // Bare `NoImplicitPrelude` modules (no explicit `import Prelude`) keep
+        // the legacy wired-in builtin semantics: filter == null allows every
+        // wired-in Prelude entity while `populatePreludeFns` stays off.  But
+        // when such a module *does* explicitly import Prelude, its import
+        // specification must still be honoured (Haskell 2010 §5.3.1).
+        const prelude_filter: ?known_mod.PreludeFilter = if (no_implicit_prelude and
+            !mentionsPrelude(module.imports))
+            null
+        else
+            prelude_visibility.asFilter();
+        var rename_env = try renamer_mod.RenameEnv.initWithPreludeFilter(
+            self.alloc,
+            &self.u_supply,
+            &self.diags,
+            no_implicit_prelude,
+            prelude_filter,
+        );
         defer rename_env.deinit();
         // Seed with names from imported modules only (not all compiled modules).
         try self.seedRenamerFromImports(&rename_env, module.imports);
@@ -564,7 +653,7 @@ pub const CompileEnv = struct {
 
         // ── Typecheck ────────────────────────────────────────────────────
         var ty_env = try env_mod.TyEnv.init(self.alloc);
-        try env_mod.initBuiltins(&ty_env, &self.u_supply, no_implicit_prelude);
+        try env_mod.initBuiltinsWithPreludeFilter(&ty_env, &self.u_supply, no_implicit_prelude, prelude_filter);
         // Seed with types from imported modules only.
         try self.seedTyEnvFromImports(&ty_env, module.imports);
 
@@ -586,7 +675,8 @@ pub const CompileEnv = struct {
         defer ext_type_con_names.deinit(self.alloc);
 
         var module_types = try infer_mod.inferModule(&infer_ctx, renamed, &ext_type_con_names);
-        defer module_types.deinit(self.alloc);
+        var module_types_owned = true;
+        defer if (module_types_owned) module_types.deinit(self.alloc);
         if (self.diags.hasErrors()) return null;
 
         // ── Desugar ──────────────────────────────────────────────────────
@@ -612,6 +702,10 @@ pub const CompileEnv = struct {
         // Imports whose source did not appear in this build (e.g. resolved
         // via `--package-db`, or simply missing) are silently skipped — the
         // earlier compilation stages have already diagnosed those.
+        //
+        // tracked in: https://github.com/adinapoli/rusholme/issues/998
+        // Re-export entries currently bypass import specifications: every
+        // directly-imported iface is passed unfiltered to `buildModIface`.
         var imported_ifaces_list: std.ArrayListUnmanaged(ModIface) = .empty;
         defer imported_ifaces_list.deinit(self.alloc);
         for (module.imports) |imp| {
@@ -624,6 +718,7 @@ pub const CompileEnv = struct {
             export_list,
             core_prog,
             &module_types,
+            renamed.declarations,
             imported_ifaces_list.items,
         );
         // Extend the interface with class and dictionary name data so that
@@ -638,12 +733,18 @@ pub const CompileEnv = struct {
         // Store class environment and dictionary names for downstream modules.
         // These are needed so that importing modules can resolve class
         // constraints and dictionary evidence for type classes defined here.
+        // Also retain the inferred types and renamed declarations for
+        // front-ends (`rhc check`) that report binding types.
         {
             const owned_name = try self.alloc.dupe(u8, module_name);
             var stored_class_env = ClassEnv.init(self.alloc);
             try stored_class_env.mergeFrom(&module_types.class_env);
             try self.class_envs.put(self.alloc, owned_name, stored_class_env);
             try self.dict_names_map.put(self.alloc, owned_name, desugar_result.dict_names);
+            if (self.module_types.getPtr(owned_name)) |old_mt| old_mt.deinit(self.alloc);
+            try self.module_types.put(self.alloc, owned_name, module_types);
+            module_types_owned = false;
+            try self.renamed_modules.put(self.alloc, owned_name, renamed);
         }
 
         return core_prog;
@@ -701,6 +802,10 @@ pub const SourceModule = struct {
     /// supply source text without a backing file, or in `cmdBuild` until
     /// per-module `.bc` backend caching is implemented — see #456).
     source_path: ?[]const u8 = null,
+    /// User-facing path for diagnostic rendering only (e.g. the original
+    /// source path). Unlike `source_path`, setting this never enables cache
+    /// reads/writes, so read-only commands can still render source locations.
+    display_path: ?[]const u8 = null,
 };
 
 /// The result of a whole-program compilation.
@@ -1976,9 +2081,10 @@ test "compileSingle: NoImplicitPrelude still allows wired-in types and construct
     defer env.deinit();
 
     // Char, Bool, and True/False are wired-in and must remain available even
-    // when the module opts out of the implicit Prelude.  (A bare integer
-    // literal would now require `Num`/`fromInteger` in scope — #140 — which
-    // NoImplicitPrelude withholds, so `Char` is used here instead of `Int`.)
+    // when the module opts out of the implicit Prelude.  (Under
+    // NoImplicitPrelude without a visible `Num` class, an integer literal
+    // stays monomorphic `Int` rather than rewriting to `fromInteger` — #140,
+    // #904 — so `Char`/`Bool` keep this test focused on wired-in entities.)
     const source =
         \\{-# LANGUAGE NoImplicitPrelude #-}
         \\module WiredIn where
@@ -2633,9 +2739,8 @@ test "compileProgram: Type(..) re-export — data declaration with constructors 
         \\data Shape = Square | Circle
         \\
     ;
-    // The parser does not yet accept `Shape(..)` in an import spec, so B uses
-    // a whole-module `import A` to bring `Shape` and its constructors into
-    // scope.  The re-export side of the test is the only thing under test.
+    // B uses a whole-module `import A` here; the re-export side of the test
+    // is the only thing under test.
     const b_src =
         \\{-# LANGUAGE NoImplicitPrelude #-}
         \\module B (Shape(..)) where
@@ -2657,4 +2762,1007 @@ test "compileProgram: Type(..) re-export — data declaration with constructors 
     try testing.expectEqualStrings("Shape", dd.name);
     // `Shape(..)` propagates both constructors.
     try testing.expectEqual(@as(usize, 2), dd.constructors.len);
+}
+
+// ── Import specification filtering (issue #823) ──────────────────────────
+
+test "compileProgram: #823 Shape(C1) allows C1 and rejects C2" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Shape(..)) where
+        \\data Shape = C1 | C2
+        \\
+    ;
+    const ok_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Shape(C1))
+        \\value :: Shape
+        \\value = C1
+        \\
+    ;
+    const bad_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Shape(C1))
+        \\value :: Shape
+        \\value = C2
+        \\
+    ;
+
+    var ok = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = ok_main, .file_id = 2 },
+    }, &.{});
+    defer ok.env.deinit();
+    try testing.expect(!ok.result.had_errors);
+
+    var bad = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = bad_main, .file_id = 2 },
+    }, &.{});
+    defer bad.env.deinit();
+    try testing.expect(bad.result.had_errors);
+
+    var found = false;
+    for (bad.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable) {
+            try testing.expectEqualStrings("E003", d.code.code());
+            try testing.expect(std.mem.indexOf(u8, d.message, "C2") != null);
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 Shape(..) allows every constructor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Shape(..)) where
+        \\data Shape = C1 | C2
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Shape(..))
+        \\one :: Shape
+        \\one = C1
+        \\two :: Shape
+        \\two = C2
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 Shape without sublist rejects constructors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Shape(..)) where
+        \\data Shape = C1 | C2
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Shape)
+        \\value :: Shape
+        \\value = C1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "C1") != null) {
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 explicit import list rejects unlisted value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (foo, bar) where
+        \\foo :: Char
+        \\foo = 'f'
+        \\bar :: Char
+        \\bar = 'b'
+        \\
+    ;
+    const ok_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (foo)
+        \\answer :: Char
+        \\answer = foo
+        \\
+    ;
+    const bad_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (foo)
+        \\answer :: Char
+        \\answer = bar
+        \\
+    ;
+
+    var ok = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = ok_main, .file_id = 2 },
+    }, &.{});
+    defer ok.env.deinit();
+    try testing.expect(!ok.result.had_errors);
+
+    var bad = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = bad_main, .file_id = 2 },
+    }, &.{});
+    defer bad.env.deinit();
+    try testing.expect(bad.result.had_errors);
+    var found = false;
+    for (bad.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "bar") != null) {
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 hiding (Shape) keeps constructor C1 in scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Shape(..)) where
+        \\data Shape = C1 | C2
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A hiding (Shape)
+        \\value = C1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 import A (T) does not bring constructor T into scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (T(..)) where
+        \\data T = T | U
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (T)
+        \\value = T
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "T") != null) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 unrestricted import keeps same-name constructor in scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    // A type and its constructor share both name and unique (`data Down a =
+    // Down a`).  A plain `import A` must keep the constructor usable at term
+    // level — the type-only marking from bindImportedTypeName must not reject
+    // a constructor that happens to carry the same unique.
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Down(..)) where
+        \\data Down a = Down a
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A
+        \\value = Down 1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 bare data-constructor import does not import it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Shape(..)) where
+        \\data Shape = C1 | C2
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (C1)
+        \\value = C1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "C1") != null) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 import Prelude () rejects wired-in putStrLn with E003" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import Prelude ()
+        \\main :: IO ()
+        \\main = putStrLn "x"
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "putStrLn") != null) found = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 hiding (MyClass) keeps methods in scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const lib_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Lib (MyClass(..)) where
+        \\class MyClass a where
+        \\  myMethod :: a -> Bool
+        \\instance MyClass Bool where
+        \\  myMethod True = True
+        \\  myMethod False = False
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import Lib hiding (MyClass)
+        \\value = myMethod True
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Lib", .source = lib_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 hiding (bar) rejects bar and accepts foo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (foo, bar) where
+        \\foo :: Char
+        \\foo = 'f'
+        \\bar :: Char
+        \\bar = 'b'
+        \\
+    ;
+    const ok_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A hiding (bar)
+        \\answer :: Char
+        \\answer = foo
+        \\
+    ;
+    const bad_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A hiding (bar)
+        \\answer :: Char
+        \\answer = bar
+        \\
+    ;
+
+    var ok = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = ok_main, .file_id = 2 },
+    }, &.{});
+    defer ok.env.deinit();
+    try testing.expect(!ok.result.had_errors);
+
+    var bad = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = bad_main, .file_id = 2 },
+    }, &.{});
+    defer bad.env.deinit();
+    try testing.expect(bad.result.had_errors);
+    var found = false;
+    for (bad.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "bar") != null) {
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 multiple imports union type and constructor visibility" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const lib_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Lib (T(..)) where
+        \\data T = T | U
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import Lib (T(..))
+        \\import Lib (T)
+        \\value = T
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Lib", .source = lib_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 qualified import does not expose unqualified names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude (foo) where
+        \\foo :: Char
+        \\foo = 'f'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import qualified Prelude
+        \\value = foo
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "foo") != null) found = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 import Prelude () rejects integer literal with E003" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import Prelude ()
+        \\value = 1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "fromInteger") != null) found = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 Prelude hiding (fromInteger) rejects integer literal with E003" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import Prelude hiding (fromInteger)
+        \\value = 1
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "fromInteger") != null) found = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 do-block resolves >>= through Prelude import spec" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    // A non-final generator needs `>>=` in the §3.14 translation; omitting
+    // it from the explicit Prelude import list must yield E003.
+    const main_src =
+        \\module Main where
+        \\import Prelude (IO, putStrLn, Maybe(..))
+        \\main :: IO ()
+        \\main = do
+        \\  x <- Just ()
+        \\  putStrLn "x"
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+    var found_bind = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, ">>=") != null) found_bind = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found_bind);
+}
+
+test "compileProgram: #823 do-block resolves only operators the block needs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+
+    const cases = [_][]const u8{
+        // Single-statement do: neither >>= nor >> is needed.
+        \\module Main where
+        \\import Prelude (IO, putStrLn)
+        \\main :: IO ()
+        \\main = do
+        \\  putStrLn "x"
+        \\
+        ,
+        // Generator-only: >>= is needed, but >> is not.
+        \\module Main where
+        \\import Prelude hiding ((>>))
+        \\main :: IO ()
+        \\main = do
+        \\  x <- putStrLn "a"
+        \\  putStrLn "b"
+        \\
+        ,
+        // Statement-only: >> is needed, but >>= is not.
+        \\module Main where
+        \\import Prelude ((>>), IO, putStrLn)
+        \\main :: IO ()
+        \\main = do
+        \\  putStrLn "a"
+        \\  putStrLn "b"
+        \\
+        ,
+    };
+
+    for (cases, 0..) |main_src, i| {
+        var r = try compileProgram(alloc, io, &.{
+            .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+            .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+        }, &.{});
+        defer r.env.deinit();
+        if (r.result.had_errors) {
+            std.debug.print("case {d} unexpectedly failed:\n", .{i});
+            for (r.env.diags.diagnostics.items) |d| std.debug.print("  {s}: {s}\n", .{ d.code.code(), d.message });
+        }
+        try testing.expect(!r.result.had_errors);
+    }
+}
+
+test "compileSingle: #823 do-block compiles without a Prelude interface" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = CompileEnv.init(alloc);
+    defer env.deinit();
+
+    const source =
+        \\module DoNoPrelude where
+        \\
+        \\main :: IO ()
+        \\main = do
+        \\  putStrLn "hi"
+        \\
+    ;
+
+    const result = try env.compileSingle("DoNoPrelude", source, 1, null);
+    try testing.expect(result != null);
+    try testing.expect(!env.diags.hasErrors());
+}
+
+test "compileProgram: #823 do-block span derives from list/tuple first statement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import Prelude ()
+        \\
+        \\listFirst = do
+        \\  xs <- [1, 2]
+        \\  xs
+        \\
+        \\tupleFirst = do
+        \\  (1, 2)
+        \\  putStrLn "x"
+        \\
+        \\letFirst = do
+        \\  let y = 1
+        \\  y
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+
+    var bind_diag_count: usize = 0;
+    var then_diag_count: usize = 0;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code != .unbound_variable) continue;
+        if (std.mem.indexOf(u8, d.message, ">>=") != null) bind_diag_count += 1;
+        if (std.mem.indexOf(u8, d.message, ">>") != null and
+            std.mem.indexOf(u8, d.message, ">>=") == null) then_diag_count += 1;
+        if (std.mem.indexOf(u8, d.message, ">>=") == null and
+            std.mem.indexOf(u8, d.message, ">>") == null) continue;
+        // Synthetic spans carry line 0; the do-block diagnostic must
+        // point at the first statement's contents (file 2).
+        try testing.expectEqual(@as(u32, 2), d.span.start.file_id);
+        try testing.expectEqual(@as(u32, 2), d.span.end.file_id);
+        try testing.expect(d.span.start.line > 0);
+        try testing.expect(d.span.end.line > 0);
+    }
+    // Only listFirst needs >>=, only tupleFirst needs >>; letFirst needs
+    // neither operator.
+    try testing.expectEqual(@as(usize, 1), bind_diag_count);
+    try testing.expectEqual(@as(usize, 1), then_diag_count);
+}
+
+test "compileProgram: #823 do-block span falls back to declaration for empty containers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\import Prelude ()
+        \\
+        \\emptyTupleFirst = do
+        \\  ()
+        \\  ()
+        \\
+        \\emptyListFirst = do
+        \\  []
+        \\  []
+        \\
+        \\singleUnit = do
+        \\  ()
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+
+    var do_diag_count: usize = 0;
+    for (r.env.diags.diagnostics.items) |d| {
+        try testing.expectEqual(@as(u32, 2), d.span.start.file_id);
+        try testing.expectEqual(@as(u32, 2), d.span.end.file_id);
+        try testing.expect(d.span.start.line > 0);
+        try testing.expect(d.span.end.line > 0);
+        if (d.code == .unbound_variable and
+            std.mem.indexOf(u8, d.message, ">>") != null)
+        {
+            do_diag_count += 1;
+        }
+    }
+    // The two multi-statement blocks need `>>`; the single-statement
+    // `do { () }` needs neither operator and emits no E003.
+    try testing.expectEqual(@as(usize, 2), do_diag_count);
+}
+
+test "compileProgram: #823 explicit Prelude import spec honoured under NoImplicitPrelude" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    // Bare NoImplicitPrelude keeps wired-in Bool/True visible.
+    const bare_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\flag :: Bool
+        \\flag = True
+        \\
+    ;
+    // Explicit import list including Bool(..) keeps them visible.
+    const allowed_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import Prelude (Bool(..))
+        \\flag :: Bool
+        \\flag = True
+        \\
+    ;
+    // Explicit import list omitting Bool must hide its constructor.
+    const denied_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import Prelude ()
+        \\flag :: Bool
+        \\flag = True
+        \\
+    ;
+
+    var bare = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = bare_main, .file_id = 2 },
+    }, &.{});
+    defer bare.env.deinit();
+    try testing.expect(!bare.result.had_errors);
+
+    var allowed = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = allowed_main, .file_id = 2 },
+    }, &.{});
+    defer allowed.env.deinit();
+    try testing.expect(!allowed.result.had_errors);
+
+    var denied = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = denied_main, .file_id = 2 },
+    }, &.{});
+    defer denied.env.deinit();
+    try testing.expect(denied.result.had_errors);
+    var found = false;
+    for (denied.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "True") != null) found = true;
+        try testing.expect(std.mem.indexOf(u8, d.message, "renamer bug") == null);
+    }
+    try testing.expect(found);
+}
+
+test "compileProgram: #823 import A (Record(..)) imports record field selector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const a_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module A (Record(..)) where
+        \\data Record = Record { recordField :: Int }
+        \\
+    ;
+    const ok_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Record(..))
+        \\value :: Record -> Int
+        \\value x = recordField x
+        \\
+    ;
+    const bare_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A (Record)
+        \\value = recordField
+        \\
+    ;
+    const hiding_main =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import A hiding (Record(..))
+        \\value = recordField
+        \\
+    ;
+
+    var ok = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = ok_main, .file_id = 2 },
+    }, &.{});
+    defer ok.env.deinit();
+    try testing.expect(!ok.result.had_errors);
+
+    var bare = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = bare_main, .file_id = 2 },
+    }, &.{});
+    defer bare.env.deinit();
+    try testing.expect(bare.result.had_errors);
+    var bare_found = false;
+    for (bare.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "recordField") != null) bare_found = true;
+    }
+    try testing.expect(bare_found);
+
+    var hiding = try compileProgram(alloc, io, &.{
+        .{ .module_name = "A", .source = a_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = hiding_main, .file_id = 2 },
+    }, &.{});
+    defer hiding.env.deinit();
+    try testing.expect(hiding.result.had_errors);
+    var hiding_found = false;
+    for (hiding.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable and std.mem.indexOf(u8, d.message, "recordField") != null) hiding_found = true;
+    }
+    try testing.expect(hiding_found);
+}
+
+test "compileProgram: #823 operator-free do blocks typecheck directly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\unit :: ()
+        \\unit = do { () }
+        \\
+        \\letExpr :: Int
+        \\letExpr = do
+        \\  let x = 5
+        \\  x
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    if (r.result.had_errors) {
+        for (r.env.diags.diagnostics.items) |d| {
+            std.debug.print("  {s}: {s}\n", .{ d.code.code(), d.message });
+        }
+    }
+    try testing.expect(!r.result.had_errors);
+}
+
+test "compileProgram: #823 operator-free do-block error points at Main" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude () where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\bad :: ()
+        \\bad = do { 1 }
+        \\
+    ;
+
+    var r = try compileProgram(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = main_src, .file_id = 2 },
+    }, &.{});
+    defer r.env.deinit();
+    try testing.expect(r.result.had_errors);
+
+    var saw_error = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.severity != .@"error") continue;
+        saw_error = true;
+        try testing.expect(d.span.start.isValid());
+        try testing.expect(d.span.end.isValid());
+        try testing.expectEqual(@as(u32, 2), d.span.start.file_id);
+        try testing.expect(d.span.start.line > 0);
+    }
+    try testing.expect(saw_error);
 }

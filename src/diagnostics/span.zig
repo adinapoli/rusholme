@@ -38,9 +38,14 @@ pub const SourcePos = struct {
         };
     }
 
-    /// Returns true if this SourcePos is invalid.
+    /// Returns true if this SourcePos is valid.
+    ///
+    /// Validity is carried by the 1-based line/column coordinates, not by
+    /// `file_id`: file id 0 is a legitimate source file (e.g. the first
+    /// module assembled by the CLI), whereas `invalid()` leaves both
+    /// coordinates at 0.
     pub fn isValid(self: SourcePos) bool {
-        return self.file_id != INVALID_FILE_ID;
+        return self.line > 0 and self.column > 0;
     }
 };
 
@@ -168,6 +173,12 @@ test "SourcePos.isValid" {
     const invalid = SourcePos.invalid();
     try std.testing.expect(valid.isValid());
     try std.testing.expect(!invalid.isValid());
+}
+
+test "SourcePos.isValid accepts file_id 0 when line and column are real" {
+    const valid = SourcePos.init(0, 10, 5);
+    try std.testing.expect(valid.isValid());
+    try std.testing.expect(!SourcePos.invalid().isValid());
 }
 
 test "SourceSpan.point creates single-character span" {
