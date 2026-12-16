@@ -1496,10 +1496,40 @@ pub fn infer(ctx: *InferCtx, expr: RExpr) std.mem.Allocator.Error!*HType {
             const stmts = d.stmts;
             if (stmts.len == 0) break :blk try ctx.freshMeta();
 
-            // Every do-block gets its own monad metavariable (#938).  All the
-            // statements in this block unify against this one meta, while a
-            // lexically nested block allocates its own — nested blocks need
-            // not share a monad (e.g. a `Maybe` block inside an `IO` block).
+            // Operator-free blocks (#823): a `do` whose translation uses
+            // neither `>>=` nor `>>` is just its final expression (with any
+            // leading `let` bindings wrapped around it).  The renamer leaves
+            // both resolved names null in that case; infer the `let`s and
+            // return the final expression's type directly, with no monad
+            // metavariable, wanted constraint, or unification against `m a`.
+            const direct_final = direct: {
+                if (d.bind_name != null or d.then_name != null) break :direct false;
+                const last = stmts[stmts.len - 1];
+                if (last != .Stmt and last != .Qualifier) break :direct false;
+                for (stmts[0 .. stmts.len - 1]) |stmt| {
+                    if (stmt != .LetStmt) break :direct false;
+                }
+                break :direct true;
+            };
+            if (direct_final) {
+                try ctx.env.push();
+                defer ctx.env.pop();
+                for (stmts[0 .. stmts.len - 1]) |stmt| {
+                    try inferLetStmt(ctx, stmt.LetStmt);
+                }
+                const final_expr = switch (stmts[stmts.len - 1]) {
+                    .Stmt => |e| e,
+                    .Qualifier => |e| e,
+                    else => unreachable,
+                };
+                break :blk try infer(ctx, final_expr);
+            }
+
+            // Every monadic do-block gets its own monad metavariable (#938).
+            // All the statements in this block unify against this one meta,
+            // while a lexically nested block allocates its own — nested blocks
+            // need not share a monad (e.g. a `Maybe` block inside an `IO`
+            // block).
             const monad_ty = try ctx.freshMeta();
 
             try ctx.env.push();
@@ -1510,11 +1540,15 @@ pub fn infer(ctx: *InferCtx, expr: RExpr) std.mem.Allocator.Error!*HType {
             // solved evidence back up under the same key to decide how to
             // lower the block: a `Monad IO` instance keeps the structural
             // GRIN sequencing, anything else dispatches through the
-            // dictionary.  Guarded on `>>=` actually being a class method —
-            // boot modules with `NoImplicitPrelude` still use the wired-in
-            // do-notation names, which carry no scheme.
-            if (ctx.env.lookupScheme(d.bind_name.unique)) |bind_scheme| {
-                for (bind_scheme.constraints) |c| {
+            // dictionary.  Either operator can carry the `Monad` constraint:
+            // a generator-only block resolves `>>=` while a statement-only
+            // block resolves `>>`.  Boot modules with `NoImplicitPrelude`
+            // still use wired-in names, which carry no scheme.
+            const constraint_ops = [_]?Name{ d.bind_name, d.then_name };
+            constraint_loop: for (constraint_ops) |maybe_op| {
+                const op_name = maybe_op orelse continue;
+                const scheme = ctx.env.lookupScheme(op_name.unique) orelse continue;
+                for (scheme.constraints) |c| {
                     if (c.class_name.unique.value != Known.Class.Monad.unique.value) continue;
                     try ctx.wanted_constraints.append(ctx.alloc, .{ .Class = .{
                         .class_name = c.class_name,
@@ -1522,6 +1556,7 @@ pub fn infer(ctx: *InferCtx, expr: RExpr) std.mem.Allocator.Error!*HType {
                         .span = doEvidenceSpan(),
                         .var_unique = d.evidence_unique,
                     } });
+                    break :constraint_loop;
                 }
             }
 
@@ -1856,6 +1891,24 @@ fn inferRhs(ctx: *InferCtx, rhs: RRhs) std.mem.Allocator.Error!*HType {
 
 // ── Statement inference (do-notation) ──────────────────────────────────
 
+/// Infer a do-block `let` statement's declarations into the current scope.
+fn inferLetStmt(ctx: *InferCtx, decls: []const RDecl) std.mem.Allocator.Error!void {
+    // Collect type signatures first (Pass 0).
+    var sigs = try collectLetSigs(ctx, decls);
+    defer sigs.deinit(ctx.alloc);
+
+    // Infer each binding, passing the signature if available.
+    for (decls) |decl| {
+        const sig: ?*const TypeSigEntry = blk: {
+            if (decl == .FunBind) {
+                break :blk sigs.getPtr(decl.FunBind.name.unique);
+            }
+            break :blk null;
+        };
+        try inferLetDecl(ctx, decl, sig);
+    }
+}
+
 /// Infer the inner type of a do-statement (the `a` in `m a`).
 ///
 /// `monad_ty` is the owning block's monad metavariable; all statements of one
@@ -1890,20 +1943,7 @@ fn inferStmt(ctx: *InferCtx, monad_ty: *HType, stmt: RStmt) std.mem.Allocator.Er
             break :blk inner;
         },
         .LetStmt => |decls| blk: {
-            // Collect type signatures first (Pass 0)
-            var sigs = try collectLetSigs(ctx, decls);
-            defer sigs.deinit(ctx.alloc);
-
-            // Infer each binding, passing the signature if available
-            for (decls) |decl| {
-                const sig: ?*const TypeSigEntry = blk2: {
-                    if (decl == .FunBind) {
-                        break :blk2 sigs.getPtr(decl.FunBind.name.unique);
-                    }
-                    break :blk2 null;
-                };
-                try inferLetDecl(ctx, decl, sig);
-            }
+            try inferLetStmt(ctx, decls);
             break :blk ctx.freshMeta();
         },
     };
@@ -5170,6 +5210,56 @@ test "infer: do-block statements still share one monad meta (#938)" {
     _ = try infer(&ctx, do_expr);
 
     try testing.expect(diags.hasErrors());
+}
+
+test "infer: operator-free do-blocks return their final expression type (#823)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = try TyEnv.init(alloc);
+    defer env.deinit();
+    var mv = MetaVarSupply{};
+    var us = UniqueSupply{};
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(alloc);
+
+    var ctx = makeCtx(&arena, &env, &mv, &us, &diags);
+
+    // do { () } :: ()
+    const unit_stmts = [_]RStmt{.{ .Stmt = .{ .Tuple = &.{} } }};
+    const unit_do = RExpr{ .Do = .{
+        .stmts = &unit_stmts,
+        .bind_name = null,
+        .then_name = null,
+        .evidence_unique = testName("doUnit", 19500).unique,
+    } };
+    const unit_ty = (try infer(&ctx, unit_do)).chase();
+    try testing.expect(unit_ty == .Con);
+    try testing.expectEqualStrings("()", unit_ty.Con.name.base);
+
+    // do { let x = 5; x } :: Int
+    const x_name = testName("x", 19501);
+    const let_decl = RDecl{ .PatBind = .{
+        .pattern = .{ .Var = .{ .name = x_name, .span = testSpan() } },
+        .rhs = .{ .UnGuarded = .{ .Lit = .{ .Int = .{ .value = 5, .span = testSpan() } } } },
+        .span = testSpan(),
+    } };
+    const let_stmts = [_]RStmt{
+        .{ .LetStmt = &.{let_decl} },
+        .{ .Stmt = .{ .Var = .{ .name = x_name, .span = testSpan() } } },
+    };
+    const let_do = RExpr{ .Do = .{
+        .stmts = &let_stmts,
+        .bind_name = null,
+        .then_name = null,
+        .evidence_unique = testName("doLet", 19502).unique,
+    } };
+    const let_ty = (try infer(&ctx, let_do)).chase();
+    try testing.expect(let_ty == .Con);
+    try testing.expectEqualStrings("Int", let_ty.Con.name.base);
+
+    try testing.expect(!diags.hasErrors());
 }
 
 test "infer: let-binding with polymorphic signature works" {

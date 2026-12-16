@@ -569,6 +569,18 @@ fn collectHTypeFreeMetas(
 
 // ── Built-in environment ───────────────────────────────────────────────
 
+fn filterAllowsValue(filter: ?Known.PreludeFilter, name: []const u8) bool {
+    return if (filter) |f| f.allowsValue(name) else true;
+}
+
+fn filterAllowsType(filter: ?Known.PreludeFilter, name: []const u8) bool {
+    return if (filter) |f| f.allowsType(name) else true;
+}
+
+fn filterAllowsConstructor(filter: ?Known.PreludeFilter, type_name: []const u8, con_name: []const u8) bool {
+    return if (filter) |f| f.allowsConstructor(type_name, con_name) else true;
+}
+
 /// Populate a `TyEnv` with the built-ins needed for M1.
 ///
 /// When `no_implicit_prelude` is true (module carries
@@ -583,7 +595,23 @@ fn collectHTypeFreeMetas(
 /// per-node tracking.  This is what lets `TyEnv.init → initBuiltins →
 /// deinit` run leak-free under `std.testing.allocator` (#496).
 pub fn initBuiltins(env: *TyEnv, supply: *UniqueSupply, no_implicit_prelude: bool) std.mem.Allocator.Error!void {
+    return initBuiltinsWithPreludeFilter(env, supply, no_implicit_prelude, null);
+}
+
+/// Like `initBuiltins`, but restricts wired-in Prelude bindings to those
+/// visible under `prelude_filter` (derived from the module's implicit or
+/// explicit `import Prelude` specification).  A bare `NoImplicitPrelude`
+/// module passes `null` and keeps the legacy wired-in semantics; a
+/// `NoImplicitPrelude` module with an explicit `import Prelude` passes a
+/// filter and has its import specification honoured.
+pub fn initBuiltinsWithPreludeFilter(
+    env: *TyEnv,
+    supply: *UniqueSupply,
+    no_implicit_prelude: bool,
+    prelude_filter: ?Known.PreludeFilter,
+) std.mem.Allocator.Error!void {
     _ = supply; // reserved for future use if we need to mint fresh IDs for other built-ins
+    const filter = prelude_filter;
 
     // Every HType allocated below is owned by the env's type arena.
     const alloc = env.typeAllocator();
@@ -600,17 +628,17 @@ pub fn initBuiltins(env: *TyEnv, supply: *UniqueSupply, no_implicit_prelude: boo
     // String = [Char].  Represented as `List Char`.
     const string_ty = try applyTy(Known.Type.List, &.{char_ty}, alloc);
 
-    // ── Wired-in monomorphic bindings (always present) ─────────────────
+    // ── Wired-in monomorphic bindings ──────────────────────────────────
 
     // Primitive types
-    try env.bindMono(Known.Type.Char, char_ty);
-    try env.bindMono(Known.Type.Int, int_ty);
-    try env.bindMono(Known.Type.Bool, bool_ty);
-    try env.bindMono(Known.Type.Double, double_ty);
+    if (filterAllowsType(filter, "Char")) try env.bindMono(Known.Type.Char, char_ty);
+    if (filterAllowsType(filter, "Int")) try env.bindMono(Known.Type.Int, int_ty);
+    if (filterAllowsType(filter, "Bool")) try env.bindMono(Known.Type.Bool, bool_ty);
+    if (filterAllowsType(filter, "Double")) try env.bindMono(Known.Type.Double, double_ty);
 
     // Data constructors: True, False
-    try env.bindMono(Known.Con.True, bool_ty);
-    try env.bindMono(Known.Con.False, bool_ty);
+    if (filterAllowsConstructor(filter, "Bool", "True")) try env.bindMono(Known.Con.True, bool_ty);
+    if (filterAllowsConstructor(filter, "Bool", "False")) try env.bindMono(Known.Con.False, bool_ty);
 
     // Unit constructor
     try env.bindMono(Known.Con.Unit, unit_ty);
@@ -688,7 +716,7 @@ pub fn initBuiltins(env: *TyEnv, supply: *UniqueSupply, no_implicit_prelude: boo
         }
     }
 
-    if (no_implicit_prelude) return;
+    if (no_implicit_prelude and filter == null) return;
 
     // ── Prelude-only bindings (suppressed by NoImplicitPrelude) ────────
 
@@ -696,18 +724,22 @@ pub fn initBuiltins(env: *TyEnv, supply: *UniqueSupply, no_implicit_prelude: boo
     const io_unit = try applyTy(Known.Type.IO, &.{unit_ty}, alloc);
 
     // putStrLn : String -> IO ()
-    const putStrLn_ty = try funTy(string_ty, io_unit, alloc);
-    try env.bindMono(Known.Fn.putStrLn, putStrLn_ty);
+    if (filterAllowsValue(filter, "putStrLn")) {
+        const putStrLn_ty = try funTy(string_ty, io_unit, alloc);
+        try env.bindMono(Known.Fn.putStrLn, putStrLn_ty);
+    }
 
     // putStr : String -> IO ()
-    const putStr_ty = try funTy(string_ty, io_unit, alloc);
-    try env.bindMono(Known.Fn.putStr, putStr_ty);
+    if (filterAllowsValue(filter, "putStr")) {
+        const putStr_ty = try funTy(string_ty, io_unit, alloc);
+        try env.bindMono(Known.Fn.putStr, putStr_ty);
+    }
 
     // otherwise : Bool  (always-true guard sentinel, identical to True)
-    try env.bindMono(Known.Fn.otherwise, bool_ty);
+    if (filterAllowsValue(filter, "otherwise")) try env.bindMono(Known.Fn.otherwise, bool_ty);
 
     // error : forall a. String -> a
-    {
+    if (filterAllowsValue(filter, "error")) {
         const a_id: u64 = 10004;
         const a_name = Name{ .base = "a", .unique = .{ .value = a_id } };
         const a_ty = rigidTy(a_name);
@@ -716,7 +748,7 @@ pub fn initBuiltins(env: *TyEnv, supply: *UniqueSupply, no_implicit_prelude: boo
     }
 
     // undefined : forall a. a
-    {
+    if (filterAllowsValue(filter, "undefined")) {
         const a_id: u64 = 10005;
         const a_name = Name{ .base = "a", .unique = .{ .value = a_id } };
         const a_ty = rigidTy(a_name);

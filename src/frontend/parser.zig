@@ -25,6 +25,13 @@ const TokenTag = std.meta.Tag(Token);
 
 const max_loop_iterations: usize = 10_000;
 
+/// The result of parsing a parenthesised operator name: its spelling and
+/// whether it was a `consym` (constructor operator, e.g. `(:)`).
+const ParsedOperator = struct {
+    name: []const u8,
+    is_constructor: bool,
+};
+
 pub const ParseError = error{
     UnexpectedToken,
     UnexpectedEOF,
@@ -813,39 +820,13 @@ pub const Parser = struct {
         }
         // ( varsym ) or ( consym ) or ( - ) — operator export
         // Haskell 2010 §5.2: exports include operator names in parentheses.
-        // The `-` (minus) operator is tokenized as a reserved symbol rather
-        // than a varsym, so we handle it explicitly.
         if (try self.check(.open_paren)) {
             _ = try self.advance();
-            const op_tok = try self.peek();
-            const op_name = switch (std.meta.activeTag(op_tok.token)) {
-                .varsym => blk: {
-                    _ = try self.advance();
-                    break :blk op_tok.token.varsym;
-                },
-                .consym => blk: {
-                    _ = try self.advance();
-                    break :blk op_tok.token.consym;
-                },
-                .minus => blk: {
-                    _ = try self.advance();
-                    break :blk "-";
-                },
-                .bang => blk: {
-                    _ = try self.advance();
-                    break :blk "!";
-                },
-                .dot => blk: {
-                    _ = try self.advance();
-                    break :blk ".";
-                },
-                else => {
-                    try self.emitErrorMsg(op_tok.span, "expected operator symbol in export list");
-                    return error.UnexpectedToken;
-                },
-            };
-            _ = try self.expect(.close_paren);
-            return .{ .Var = op_name };
+            const op = try self.parseParenOperator("in export list");
+            return if (op.is_constructor)
+                .{ .Con = op.name }
+            else
+                .{ .Var = op.name };
         }
         const got = try self.peek();
         try self.emitErrorMsg(got.span, "expected export specification");
@@ -899,11 +880,15 @@ pub const Parser = struct {
                     .sub = sub,
                 } });
             } else if (tag == .open_paren) {
-                // ( varsym ) — operator import
+                // ( op ) — operator import (`+`, `>>=`, `:`, `-`, `!`, `.`).
+                // A `consym` names a data constructor operator, so it must
+                // arrive as `.Con` (not `.Var`) for ImportFilter to see it.
                 _ = try self.advance();
-                const op = try self.expect(.varsym);
-                _ = try self.expect(.close_paren);
-                try items.append(self.allocator, .{ .Var = op.token.varsym });
+                const op = try self.parseParenOperator("in import list");
+                try items.append(self.allocator, if (op.is_constructor)
+                    .{ .Con = op.name }
+                else
+                    .{ .Var = op.name });
             } else {
                 break;
             }
@@ -918,9 +903,53 @@ pub const Parser = struct {
         };
     }
 
-    /// Parse an optional sub-import after a type constructor in an import
-    /// spec: `(..)` → `.All`, `(C1, C2)` → `.Named [...]`, missing → `.None`.
-    /// Implements #823.
+    /// Parse the operator symbol inside a parenthesised operator name:
+    /// `(varsym)` / `(consym)` / `(-)` / `(!)` / `(.)`.  The opening paren
+    /// has already been consumed; consumes the operator and its closing paren.
+    fn parseParenOperator(self: *Parser, context: []const u8) ParseError!ParsedOperator {
+        const op_tok = try self.peek();
+        const is_constructor = std.meta.activeTag(op_tok.token) == .consym;
+        const op_name: []const u8 = switch (std.meta.activeTag(op_tok.token)) {
+            .varsym => blk: {
+                _ = try self.advance();
+                break :blk op_tok.token.varsym;
+            },
+            .consym => blk: {
+                _ = try self.advance();
+                break :blk op_tok.token.consym;
+            },
+            .minus => blk: {
+                _ = try self.advance();
+                break :blk "-";
+            },
+            .bang => blk: {
+                _ = try self.advance();
+                break :blk "!";
+            },
+            .dot => blk: {
+                _ = try self.advance();
+                break :blk ".";
+            },
+            else => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "expected operator symbol {s}",
+                    .{context},
+                );
+                try self.emitErrorMsg(op_tok.span, msg);
+                return error.UnexpectedToken;
+            },
+        };
+        _ = try self.expect(.close_paren);
+        return .{ .name = op_name, .is_constructor = is_constructor };
+    }
+
+    /// Parse an optional sub-import after a type constructor or class in an
+    /// import spec: `(..)` → `.All`, `(C1, C2)` / `(m1, m2)` → `.Named [...]`,
+    /// missing → `.None`.  Implements #823.
+    ///
+    /// Invalid import-spec diagnostics and source spans are tracked in:
+    /// https://github.com/adinapoli/rusholme/issues/991
     fn parseTyConSub(self: *Parser) ParseError!ast_mod.TyConSub {
         if (!(try self.check(.open_paren))) return .None;
         _ = try self.advance();
@@ -929,14 +958,30 @@ pub const Parser = struct {
             _ = try self.expect(.close_paren);
             return .All;
         }
-        // Comma-separated list of constructor names (conids) — possibly
-        // empty (`T()` would mean "type with no constructors", which is
-        // rare but legal in Haskell 2010).
+        // Comma-separated list of constructor names (conids), class method
+        // names (varids), or parenthesised operator methods (`(>>=)`) —
+        // possibly empty (`T()` means "type with no constructors/methods",
+        // legal in Haskell 2010).
         var cons: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer cons.deinit(self.allocator);
         while (true) {
             if (try self.check(.close_paren)) break;
-            const c = try self.expect(.conid);
-            try cons.append(self.allocator, c.token.conid);
+            const tag = try self.peekTag();
+            if (tag == .conid) {
+                const c = try self.advance();
+                try cons.append(self.allocator, c.token.conid);
+            } else if (tag == .varid) {
+                const m = try self.advance();
+                try cons.append(self.allocator, m.token.varid);
+            } else if (tag == .open_paren) {
+                _ = try self.advance();
+                const op = try self.parseParenOperator("in import sublist");
+                try cons.append(self.allocator, op.name);
+            } else {
+                const got = try self.peek();
+                try self.emitErrorMsg(got.span, "expected constructor or method name in import sublist");
+                return error.UnexpectedToken;
+            }
             if (try self.match(.comma) == null) break;
         }
         _ = try self.expect(.close_paren);
@@ -1049,7 +1094,7 @@ pub const Parser = struct {
         }
 
         // ── Not an ( op ) form. If we still have open_paren, it's a pattern binding.
-        // (Haskell 2010 §4.4.3: funlhs → pat varop pat). 
+        // (Haskell 2010 §4.4.3: funlhs → pat varop pat).
         // Fallback to PatBindDecl which handles: (x:xs) ++ ys = ...
         if (try self.check(.open_paren)) {
             return try self.parsePatBindDecl();
@@ -3992,11 +4037,13 @@ pub const Parser = struct {
         }
 
         const rec_node = try self.allocNode(ast_mod.Expr, rec_expr);
-        return .{ .RecordUpdate = .{
-            .expr = rec_node,
-            .fields = try fields.toOwnedSlice(self.allocator),
-            .span = start_span, // Fallback - shouldn't reach here
-        } };
+        return .{
+            .RecordUpdate = .{
+                .expr = rec_node,
+                .fields = try fields.toOwnedSlice(self.allocator),
+                .span = start_span, // Fallback - shouldn't reach here
+            },
+        };
     }
 
     /// Legacy function for backward compatibility. Tries to parse an atomic pattern.
@@ -6101,4 +6148,85 @@ test "expr: right section still parses as a section, not a tuple" {
     const expr = try parseTestExpr(&arena, "x = (+ 1)");
     try std.testing.expect(expr == .RightSection);
     try std.testing.expectEqualStrings("+", expr.RightSection.op.name);
+}
+
+test "import spec #823: reserved operator tokens in import lists and sublists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator,
+        \\module M where
+        \\import Prelude (Num((-)), (!))
+        \\import Data.Function ((.))
+        \\import A (MyClass((-)))
+    );
+    try std.testing.expectEqual(@as(usize, 3), mod.imports.len);
+
+    const prelude_items = mod.imports[0].specs.?.items;
+    try std.testing.expectEqual(@as(usize, 2), prelude_items.len);
+    try std.testing.expect(prelude_items[0] == .TyCon);
+    try std.testing.expectEqualStrings("Num", prelude_items[0].TyCon.name);
+    try std.testing.expectEqualStrings("-", prelude_items[0].TyCon.sub.Named[0]);
+    try std.testing.expect(prelude_items[1] == .Var);
+    try std.testing.expectEqualStrings("!", prelude_items[1].Var);
+
+    const function_items = mod.imports[1].specs.?.items;
+    try std.testing.expectEqual(@as(usize, 1), function_items.len);
+    try std.testing.expect(function_items[0] == .Var);
+    try std.testing.expectEqualStrings(".", function_items[0].Var);
+
+    const class_items = mod.imports[2].specs.?.items;
+    try std.testing.expect(class_items[0] == .TyCon);
+    try std.testing.expectEqualStrings("-", class_items[0].TyCon.sub.Named[0]);
+}
+
+test "import spec #823: constructor operator import emits Con spec" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator,
+        \\module M where
+        \\import M ((:))
+    );
+    try std.testing.expectEqual(@as(usize, 1), mod.imports.len);
+    const items = mod.imports[0].specs.?.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expect(items[0] == .Con);
+    try std.testing.expectEqualStrings(":", items[0].Con);
+}
+
+test "import spec #823: method sublists accept varids and parenthesised operators" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mod = try parseTestModule(allocator,
+        \\module M where
+        \\import A (MyClass(myMethod, (>>=)))
+        \\import B (Applicative((<*>)), Monad((>>=)))
+    );
+    try std.testing.expectEqual(@as(usize, 2), mod.imports.len);
+
+    const first_items = mod.imports[0].specs.?.items;
+    try std.testing.expectEqual(@as(usize, 1), first_items.len);
+    try std.testing.expect(first_items[0] == .TyCon);
+    try std.testing.expectEqualStrings("MyClass", first_items[0].TyCon.name);
+    try std.testing.expect(first_items[0].TyCon.sub == .Named);
+    const first_sub = first_items[0].TyCon.sub.Named;
+    try std.testing.expectEqual(@as(usize, 2), first_sub.len);
+    try std.testing.expectEqualStrings("myMethod", first_sub[0]);
+    try std.testing.expectEqualStrings(">>=", first_sub[1]);
+
+    const second_items = mod.imports[1].specs.?.items;
+    try std.testing.expectEqual(@as(usize, 2), second_items.len);
+    try std.testing.expect(second_items[0] == .TyCon);
+    try std.testing.expectEqualStrings("Applicative", second_items[0].TyCon.name);
+    try std.testing.expect(second_items[0].TyCon.sub == .Named);
+    try std.testing.expectEqualStrings("<*>", second_items[0].TyCon.sub.Named[0]);
+    try std.testing.expect(second_items[1] == .TyCon);
+    try std.testing.expectEqualStrings("Monad", second_items[1].TyCon.name);
+    try std.testing.expect(second_items[1].TyCon.sub == .Named);
+    try std.testing.expectEqualStrings(">>=", second_items[1].TyCon.sub.Named[0]);
 }

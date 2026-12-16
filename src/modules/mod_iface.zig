@@ -42,6 +42,7 @@ const core = @import("../core/ast.zig");
 const naming = @import("../naming/unique.zig");
 const htype_mod = @import("../typechecker/htype.zig");
 const infer_mod = @import("../typechecker/infer.zig");
+const renamer_mod = @import("../renamer/renamer.zig");
 const ast = @import("../frontend/ast.zig");
 
 pub const Name = naming.Name;
@@ -453,6 +454,10 @@ pub const ExportedDataDecl = struct {
     tyvar_uniques: []const u64,
     /// Exported data constructors.
     constructors: []const DataCon,
+    /// Record field selector names associated with this type (#823).
+    /// Used by import filtering so `T(..)` / `T(field)` / `hiding (T(..))`
+    /// match record selectors alongside constructors.
+    selectors: []const []const u8 = &.{},
 };
 
 // ── ModIface ─────────────────────────────────────────────────────────────
@@ -479,6 +484,8 @@ pub const ModIface = struct {
     /// Version history:
     ///   0 — initial format (values, data_decls, fingerprint only)
     ///   1 — added class_infos, instance_infos, dict_entries (#616)
+    ///   2 — added AppTy serialised core type (#934)
+    ///   3 — added data_decl selectors for record-field import filtering (#823)
     ///
     /// The default is `0` (not `rhi_format_version`) so that in-memory ifaces
     /// constructed during compilation are distinguishable from cache-loaded
@@ -533,6 +540,7 @@ pub fn buildModIface(
     export_list: ?[]const ExportSpec,
     core_prog: CoreProgram,
     module_types: *const ModuleTypes,
+    renamed_decls: []const renamer_mod.RDecl,
     imported_ifaces: []const ModIface,
 ) std.mem.Allocator.Error!ModIface {
     // ── Expand class `C(..)` exports into method name Var entries ───────
@@ -563,18 +571,22 @@ pub fn buildModIface(
     const effective_exports = if (export_list != null) expanded_exports.items else null;
 
     // ── Collect exported value bindings ─────────────────────────────────
+    // Record field selectors follow their owning type's export spec:
+    // `T(..)` exports them alongside constructors (Haskell 2010 §5.2).
     var values: std.ArrayListUnmanaged(ExportedValue) = .empty;
 
     for (core_prog.binds) |bind| {
         switch (bind) {
             .NonRec => |bp| {
-                if (!isValueExported(bp.binder.name, effective_exports)) continue;
+                if (!isValueExported(bp.binder.name, effective_exports) and
+                    !isSelectorExported(bp.binder.name.base, renamed_decls, export_list)) continue;
                 const ev = try buildExportedValue(alloc, bp.binder.name, module_types) orelse continue;
                 try values.append(alloc, ev);
             },
             .Rec => |pairs| {
                 for (pairs) |bp| {
-                    if (!isValueExported(bp.binder.name, effective_exports)) continue;
+                    if (!isValueExported(bp.binder.name, effective_exports) and
+                        !isSelectorExported(bp.binder.name.base, renamed_decls, export_list)) continue;
                     const ev = try buildExportedValue(alloc, bp.binder.name, module_types) orelse continue;
                     try values.append(alloc, ev);
                 }
@@ -619,6 +631,7 @@ pub fn buildModIface(
             .tyvar_names = tyvar_names,
             .tyvar_uniques = tyvar_uniques,
             .constructors = try cons.toOwnedSlice(alloc),
+            .selectors = try collectSelectorsForType(alloc, renamed_decls, dd.name.base, export_list),
         });
     }
 
@@ -684,6 +697,54 @@ pub fn buildModIface(
     };
 }
 
+/// True when `selector_name` is a record field selector of an exported type
+/// and is exported either explicitly (`Var`) or via `T(..)`.
+fn isSelectorExported(
+    selector_name: []const u8,
+    renamed_decls: []const renamer_mod.RDecl,
+    export_list: ?[]const ExportSpec,
+) bool {
+    for (renamed_decls) |decl| switch (decl) {
+        .DataDecl => |dd| {
+            if (!dd.selectors.contains(selector_name)) continue;
+            const list = export_list orelse return true;
+            for (list) |spec| switch (spec) {
+                .Var => |v| if (std.mem.eql(u8, v, selector_name)) return true,
+                .Type => |ts| if (ts.with_constructors and std.mem.eql(u8, ts.name, dd.name.base)) return true,
+                else => {},
+            };
+            return false;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// Collect the exported record selector names of `type_name`.
+fn collectSelectorsForType(
+    alloc: std.mem.Allocator,
+    renamed_decls: []const renamer_mod.RDecl,
+    type_name: []const u8,
+    export_list: ?[]const ExportSpec,
+) std.mem.Allocator.Error![]const []const u8 {
+    for (renamed_decls) |decl| switch (decl) {
+        .DataDecl => |dd| {
+            if (!std.mem.eql(u8, dd.name.base, type_name)) continue;
+            if (dd.selectors.count() == 0) return &.{};
+            var out: std.ArrayListUnmanaged([]const u8) = .empty;
+            var it = dd.selectors.iterator();
+            while (it.next()) |entry| {
+                const selector_name = entry.key_ptr.*;
+                if (!isSelectorExported(selector_name, renamed_decls, export_list)) continue;
+                try out.append(alloc, selector_name);
+            }
+            return out.toOwnedSlice(alloc);
+        },
+        else => {},
+    };
+    return &.{};
+}
+
 fn containsValueByName(list: []const ExportedValue, name_str: []const u8) bool {
     for (list) |ev| {
         if (std.mem.eql(u8, ev.name, name_str)) return true;
@@ -730,6 +791,7 @@ fn reexportTypeByName(
                 .tyvar_names = dd.tyvar_names,
                 .tyvar_uniques = dd.tyvar_uniques,
                 .constructors = &.{},
+                .selectors = &.{},
             };
             try out.append(alloc, exported);
             return;
@@ -834,7 +896,7 @@ fn isValueExported(name: Name, export_list: ?[]const ExportSpec) bool {
         switch (spec) {
             .Var => |v| if (std.mem.eql(u8, v, name.base)) return true,
             .Con => |c| if (std.mem.eql(u8, c, name.base)) return true,
-.Type => {},
+            .Type => {},
             // `Type(..)` exports for classes are expanded into individual
             // method `Var` exports in `buildModIface` so that `isValueExported`
             // matches by name.  Data type constructors are handled by
@@ -894,7 +956,9 @@ fn isConExported(con_name: Name, type_name: Name, export_list: ?[]const ExportSp
 /// Version history:
 ///   0 — initial format (values, data_decls, fingerprint only)
 ///   1 — added class_infos, instance_infos, dict_entries (#616)
-pub const rhi_format_version: u32 = 2;
+///   2 — added AppTy serialised core type (#934)
+///   3 — added data_decl selectors for record-field import filtering (#823)
+pub const rhi_format_version: u32 = 3;
 
 /// Serialise a `ModIface` to its JSON `.rhi` representation.
 ///
@@ -1074,6 +1138,10 @@ fn deepCopyExportedDataDecl(alloc: std.mem.Allocator, src: ExportedDataDecl) std
             .ty = try deepCopySerialisedCoreType(alloc, c.ty),
         };
     }
+    const selectors = try alloc.alloc([]const u8, src.selectors.len);
+    for (src.selectors, 0..) |sel, i| {
+        selectors[i] = try alloc.dupe(u8, sel);
+    }
 
     return ExportedDataDecl{
         .name = try alloc.dupe(u8, src.name),
@@ -1081,6 +1149,7 @@ fn deepCopyExportedDataDecl(alloc: std.mem.Allocator, src: ExportedDataDecl) std
         .tyvar_names = tyvar_names,
         .tyvar_uniques = tyvar_uniques,
         .constructors = cons,
+        .selectors = selectors,
     };
 }
 
@@ -1521,6 +1590,7 @@ test "ModIface: writeRhi / readRhi round-trip (data declaration)" {
                 .{ .name = "Nothing", .unique = 30, .ty = s_maybe },
                 .{ .name = "Just", .unique = 31, .ty = s_just },
             },
+            .selectors = &.{ "fromJust", "maybeToJust" },
         }},
     };
 
@@ -1537,6 +1607,44 @@ test "ModIface: writeRhi / readRhi round-trip (data declaration)" {
     try testing.expectEqual(@as(usize, 2), dd.constructors.len);
     try testing.expectEqualStrings("Nothing", dd.constructors[0].name);
     try testing.expectEqualStrings("Just", dd.constructors[1].name);
+    try testing.expectEqual(@as(usize, 2), dd.selectors.len);
+    try testing.expectEqualStrings("fromJust", dd.selectors[0]);
+    try testing.expectEqualStrings("maybeToJust", dd.selectors[1]);
+}
+
+test "tryLoadCachedIface: rejects stale v2 schema" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const original = ModIface{
+        .module_name = "Stale",
+        .values = &.{},
+        .data_decls = &.{},
+        .fingerprint = 0x1234_5678,
+    };
+    const json = try writeRhi(alloc, original);
+    const stale = try std.mem.replaceOwned(
+        u8,
+        alloc,
+        json,
+        "\"format_version\": 3",
+        "\"format_version\": 2",
+    );
+    try testing.expect(std.mem.indexOf(u8, stale, "\"format_version\": 2") != null);
+
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    const rhi_path = try std.fs.path.join(alloc, &.{ tmp_root, "Stale.rhi" });
+    const file = try std.Io.Dir.createFile(.cwd(), io, rhi_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, stale);
+
+    // Same fingerprint, but the old schema version must be treated as a miss.
+    const loaded = try tryLoadCachedIface(alloc, io, rhi_path, original.fingerprint);
+    try testing.expect(loaded == null);
 }
 
 // ── Fingerprinting tests ───────────────────────────────────────────────────

@@ -199,6 +199,36 @@ pub const Con = struct {
 /// Keep this in sync with src/naming/unique.zig.
 pub const reserved_range_end: u64 = 1000;
 
+/// Predicate controlling whether a wired-in Prelude name is in scope under
+/// the importing module's Prelude import specification.
+///
+/// Defined here (rather than in `modules/import_filter.zig`) so the renamer
+/// and typechecker can consume it without depending on the compilation-session
+/// layer; `CompileEnv` adapts its `ImportFilter` to this interface.
+pub const PreludeFilter = struct {
+    ctx: *const anyopaque,
+    allows_value_fn: *const fn (ctx: *const anyopaque, name: []const u8) bool,
+    allows_type_fn: *const fn (ctx: *const anyopaque, name: []const u8) bool,
+    allows_constructor_fn: *const fn (ctx: *const anyopaque, type_name: []const u8, con_name: []const u8) bool,
+    allows_class_fn: *const fn (ctx: *const anyopaque, name: []const u8) bool,
+
+    pub fn allowsValue(self: PreludeFilter, entity: []const u8) bool {
+        return self.allows_value_fn(self.ctx, entity);
+    }
+
+    pub fn allowsType(self: PreludeFilter, entity: []const u8) bool {
+        return self.allows_type_fn(self.ctx, entity);
+    }
+
+    pub fn allowsConstructor(self: PreludeFilter, type_name: []const u8, con_name: []const u8) bool {
+        return self.allows_constructor_fn(self.ctx, type_name, con_name);
+    }
+
+    pub fn allowsClass(self: PreludeFilter, entity: []const u8) bool {
+        return self.allows_class_fn(self.ctx, entity);
+    }
+};
+
 fn name(base: []const u8, value: u64) Name {
     return .{
         .base = base,

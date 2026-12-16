@@ -661,3 +661,311 @@ test "cli e2e: two modules with an instance at the same line/column — #962" {
     // Verified against ghc -O2.
     try testing.expectEqualStrings("True\nFalse\nTrue\nGT\n", run.stdout);
 }
+
+// ── Import specification filtering (#823) ────────────────────────────────
+
+test "cli e2e: import specs #823 — Shape(C1) imports C1 and prints True" {
+    const dir = "tests/multi_module/mm002_import_tycon_sub";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm002_import_tycon_sub",
+    });
+    defer result.deinit(testing.allocator);
+
+    if (result.term.exited != 0) {
+        std.debug.print(
+            "rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n",
+            .{ result.term, result.stdout, result.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    const run = try runProgram(testing.allocator, "zig-out/mm002_import_tycon_sub");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("True\n", run.stdout);
+}
+
+test "cli e2e: import specs #823 — Shape(C1) rejects C2" {
+    const dir = "tests/multi_module/mm003_import_tycon_sub_rejected";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm003_import_tycon_sub_rejected",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expect(result.term.exited != 0);
+    try expectContains(result.stderr, "C2");
+    try expectContains(result.stderr, "not in scope");
+}
+
+test "cli e2e: import specs #823 — hiding (Shape) keeps constructors in scope" {
+    const dir = "tests/multi_module/mm004_import_hiding_shape";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm004_import_hiding_shape",
+    });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(testing.allocator, "zig-out/mm004_import_hiding_shape");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("C1 ok\n", run.stdout);
+}
+
+test "cli e2e: import specs #823 — hiding (MyClass) keeps methods in scope" {
+    const dir = "tests/multi_module/mm005_import_hiding_class";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm005_import_hiding_class",
+    });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(testing.allocator, "zig-out/mm005_import_hiding_class");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("True\n", run.stdout);
+}
+
+test "cli e2e: import specs #823 — import Class(myMethod) works" {
+    const dir = "tests/multi_module/mm008_import_class_method";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm008_import_class_method",
+    });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(testing.allocator, "zig-out/mm008_import_class_method");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("True\n", run.stdout);
+}
+
+fn expectRhcBuildError(stderr: []const u8, exit_code: u8, needle: []const u8) !void {
+    if (exit_code == 0) {
+        std.debug.print("expected rhc build to fail, stderr: {s}\n", .{stderr});
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(stderr, needle);
+    try expectContains(stderr, "E003");
+    if (std.mem.indexOf(u8, stderr, "renamer bug") != null) {
+        std.debug.print("unexpected internal typechecker error:\n{s}\n", .{stderr});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "cli e2e: import specs #823 — import T does not bring constructor T into scope" {
+    const dir = "tests/multi_module/mm006_import_shared_name_rejected";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm006_import_shared_name_rejected",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "T");
+}
+
+test "cli e2e: import specs #823 — bare data-constructor import rejected" {
+    const dir = "tests/multi_module/mm007_import_bare_con_rejected";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm007_import_bare_con_rejected",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "C1");
+}
+
+test "cli e2e: import specs #823 — Prelude hiding (putStrLn) rejected" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm009_prelude_hiding_putstrln/Main.hs",
+        "-o",
+        "zig-out/mm009_prelude_hiding_putstrln",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "putStrLn");
+}
+
+test "cli e2e: import specs #823 — import Prelude () rejects wired-in names" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm010_prelude_empty/Main.hs",
+        "-o",
+        "zig-out/mm010_prelude_empty",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "putStrLn");
+}
+
+test "cli e2e: import specs #823 — Prelude hiding (map) rejected" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm011_prelude_hiding_map/Main.hs",
+        "-o",
+        "zig-out/mm011_prelude_hiding_map",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "map");
+}
+
+test "cli e2e: import specs #823 — explicit Prelude import list works" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm012_prelude_explicit_list/Main.hs",
+        "-o",
+        "zig-out/mm012_prelude_explicit_list",
+    });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(testing.allocator, "zig-out/mm012_prelude_explicit_list");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("[2,3]\n", run.stdout);
+}
+
+test "cli e2e: import specs #823 — do block rejects hidden >>= with E003" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm013_prelude_do_missing_bind/Main.hs",
+        "-o",
+        "zig-out/mm013_prelude_do_missing_bind",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, ">>=");
+}
+
+test "cli e2e: import specs #823 — qualified Prelude rejects unqualified names" {
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        "tests/multi_module/mm014_qualified_prelude/Main.hs",
+        "-o",
+        "zig-out/mm014_qualified_prelude",
+    });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "putStrLn");
+}
+
+test "cli e2e: import specs #823 — rhc check rejects hidden Prelude name" {
+    const result = try runRhc(testing.allocator, &.{ "check", "tests/multi_module/mm009_prelude_hiding_putstrln/Main.hs" });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "putStrLn");
+    try expectContains(result.stderr, "mm009_prelude_hiding_putstrln/Main.hs:8:");
+    try expectContains(result.stderr, "main = putStrLn \"hidden\"");
+}
+
+test "cli e2e: import specs #823 — rhc check accepts explicit Prelude import list" {
+    const result = try runRhc(testing.allocator, &.{ "check", "tests/multi_module/mm012_prelude_explicit_list/Main.hs" });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc check failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(result.stdout, "main :: ");
+    try testing.expectEqualStrings("", result.stderr);
+}
+
+test "cli e2e: import specs #823 — rhc ll rejects hidden Prelude name" {
+    const result = try runRhc(testing.allocator, &.{ "ll", "tests/multi_module/mm009_prelude_hiding_putstrln/Main.hs" });
+    defer result.deinit(testing.allocator);
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    try expectRhcBuildError(result.stderr, code, "putStrLn");
+    try expectContains(result.stderr, "mm009_prelude_hiding_putstrln/Main.hs:8:");
+    try expectContains(result.stderr, "main = putStrLn \"hidden\"");
+}
+
+test "cli e2e: import specs #823 — rhc ll accepts explicit Prelude import list" {
+    const result = try runRhc(testing.allocator, &.{ "ll", "tests/multi_module/mm012_prelude_explicit_list/Main.hs" });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc ll failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(result.stdout, "define ");
+}
+
+test "cli e2e: import specs #823 — operator method sublist import works" {
+    const dir = "tests/multi_module/mm015_import_operator_method";
+    const result = try runRhc(testing.allocator, &.{
+        "build",
+        dir ++ "/Lib.hs",
+        dir ++ "/Main.hs",
+        "-o",
+        "zig-out/mm015_import_operator_method",
+    });
+    defer result.deinit(testing.allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(testing.allocator, "zig-out/mm015_import_operator_method");
+    defer run.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("True\n", run.stdout);
+}

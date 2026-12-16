@@ -24,14 +24,30 @@ const TypeError = type_error_mod.TypeError;
 const FileId = span_mod.FileId;
 
 /// ANSI color codes for terminal output
-inline fn reset() []const u8 { return "\x1b[0m"; }
-inline fn brightRed() []const u8 { return "\x1b[1;31m"; }
-inline fn brightYellow() []const u8 { return "\x1b[1;33m"; }
-inline fn brightBlue() []const u8 { return "\x1b[1;34m"; }
-inline fn brightMagenta() []const u8 { return "\x1b[1;35m"; }
-inline fn brightCyan() []const u8 { return "\x1b[1;36m"; }
-inline fn grey() []const u8 { return "\x1b[90m"; }
-inline fn brightGreen() []const u8 { return "\x1b[1;32m"; }
+inline fn reset() []const u8 {
+    return "\x1b[0m";
+}
+inline fn brightRed() []const u8 {
+    return "\x1b[1;31m";
+}
+inline fn brightYellow() []const u8 {
+    return "\x1b[1;33m";
+}
+inline fn brightBlue() []const u8 {
+    return "\x1b[1;34m";
+}
+inline fn brightMagenta() []const u8 {
+    return "\x1b[1;35m";
+}
+inline fn brightCyan() []const u8 {
+    return "\x1b[1;36m";
+}
+inline fn grey() []const u8 {
+    return "\x1b[90m";
+}
+inline fn brightGreen() []const u8 {
+    return "\x1b[1;32m";
+}
 
 /// Configuration for source context lines to show before and after errors.
 const CONTEXT_LINES_BEFORE: u32 = 1;
@@ -72,7 +88,7 @@ pub const TerminalRenderer = struct {
         // Render the primary diagnostic
         try self.renderPrimary(writer, diag);
 
-        // Render the source code snippet
+        // Render the source code snippet (synthetic spans have no source)
         try self.renderSnippet(writer, diag.span);
 
         // Render secondary notes
@@ -140,7 +156,7 @@ pub const TerminalRenderer = struct {
                 try writer.print("   metavariable: {s}?{d}{s}\n", .{ yellow_color, it.meta.id, reset_color });
 
                 try writer.writeAll(indent);
-                try writer.print("     appears in: {s}", .{ cyan_color });
+                try writer.print("     appears in: {s}", .{cyan_color});
                 const ty_str = try it.ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, ty_str, reset_color });
             },
@@ -162,24 +178,24 @@ pub const TerminalRenderer = struct {
             .application_error => |ae| {
                 try writer.print("{s}---{s} non-function application{c}", .{ err_color, reset_color, '\n' });
                 try writer.writeAll(indent);
-                try writer.print("   function type: {s}", .{ cyan_color });
+                try writer.print("   function type: {s}", .{cyan_color});
                 const fn_str = try ae.fn_ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, fn_str, reset_color });
 
                 try writer.writeAll(indent);
-                try writer.print("   argument type: {s}", .{ cyan_color });
+                try writer.print("   argument type: {s}", .{cyan_color});
                 const arg_str = try ae.arg_ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ err_color, arg_str, reset_color });
             },
             .pattern_mismatch => |pm| {
                 try writer.print("{s}---{s} pattern type mismatch{c}", .{ err_color, reset_color, '\n' });
                 try writer.writeAll(indent);
-                try writer.print("   pattern type: {s}", .{ cyan_color });
+                try writer.print("   pattern type: {s}", .{cyan_color});
                 const pat_str = try pm.pat_ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, pat_str, reset_color });
 
                 try writer.writeAll(indent);
-                try writer.print("   scrutinee type: {s}", .{ cyan_color });
+                try writer.print("   scrutinee type: {s}", .{cyan_color});
                 const scrutinee_str = try pm.scrutinee_ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ err_color, scrutinee_str, reset_color });
             },
@@ -188,7 +204,7 @@ pub const TerminalRenderer = struct {
                 try writer.writeAll(indent);
                 try writer.print("   class: {s}`{s}`{s}\n", .{ yellow_color, mi.class_name.base, reset_color });
                 try writer.writeAll(indent);
-                try writer.print("   type: {s}", .{ cyan_color });
+                try writer.print("   type: {s}", .{cyan_color});
                 const ty_str = try mi.ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, ty_str, reset_color });
             },
@@ -197,7 +213,7 @@ pub const TerminalRenderer = struct {
                 try writer.writeAll(indent);
                 try writer.print("   class: {s}`{s}`{s}\n", .{ yellow_color, oi.class_name.base, reset_color });
                 try writer.writeAll(indent);
-                try writer.print("   type: {s}", .{ cyan_color });
+                try writer.print("   type: {s}", .{cyan_color});
                 const ty_str = try oi.ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, ty_str, reset_color });
             },
@@ -206,7 +222,7 @@ pub const TerminalRenderer = struct {
                 try writer.writeAll(indent);
                 try writer.print("   class: {s}`{s}`{s}\n", .{ yellow_color, at.class_name.base, reset_color });
                 try writer.writeAll(indent);
-                try writer.print("   type: {s}", .{ cyan_color });
+                try writer.print("   type: {s}", .{cyan_color});
                 const ty_str = try at.ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, ty_str, reset_color });
             },
@@ -222,7 +238,7 @@ pub const TerminalRenderer = struct {
                 try writer.writeAll(indent);
                 try writer.print("   method: {s}`{s}`{s}\n", .{ yellow_color, mm.method_name.base, reset_color });
                 try writer.writeAll(indent);
-                try writer.print("   instance type: {s}", .{ cyan_color });
+                try writer.print("   instance type: {s}", .{cyan_color});
                 const ty_str = try mm.instance_ty.pretty(self.file_contents.allocator);
                 try writer.print("{s}`{s}`{s}\n", .{ yellow_color, ty_str, reset_color });
             },
@@ -238,6 +254,7 @@ pub const TerminalRenderer = struct {
 
     /// Render source code snippet with context and highlighting.
     fn renderSnippet(self: TerminalRenderer, writer: anytype, span: SourceSpan) !void {
+        if (!isValidSpan(span)) return;
         const content = self.file_contents.get(span.start.file_id) orelse return;
 
         // Parse the content into lines
@@ -328,10 +345,14 @@ pub const TerminalRenderer = struct {
 
     /// Render a secondary note.
     fn renderNote(self: TerminalRenderer, writer: anytype, note: Note) !void {
-        // Note prefix with location span (if present)
+        // Note prefix with location span (if present and not synthetic)
         if (note.span) |span| {
-            try writer.writeAll("   ┌─ ");
-            try self.renderLocation(writer, span);
+            if (isValidSpan(span)) {
+                try writer.writeAll("   ┌─ ");
+                try self.renderLocation(writer, span);
+            } else {
+                try writer.writeAll("   ├── ");
+            }
         } else {
             try writer.writeAll("   ├── ");
         }
@@ -351,11 +372,17 @@ pub const TerminalRenderer = struct {
 
     /// Render source location (file:line:col-line:col).
     fn renderLocation(self: TerminalRenderer, writer: anytype, span: SourceSpan) !void {
-        const path = self.path_lookup.get(span.start.file_id) orelse "<unknown>";
+        // A synthetic span must never be resolved to a real file that happens
+        // to share its sentinel file id (e.g. file id 0).
+        const valid = isValidSpan(span);
+        const path = if (valid)
+            self.path_lookup.get(span.start.file_id) orelse "<unknown>"
+        else
+            "<unknown>";
 
         if (span.start.file_id == span.end.file_id and span.start.line == span.end.line) {
             // Single file, single line: file.hs:10:5-20
-            try writer.print("{s}:{d}:{d}-{d} ", .{ path, span.start.line, span.start.line, span.end.column });
+            try writer.print("{s}:{d}:{d}-{d} ", .{ path, span.start.line, span.start.column, span.end.column });
         } else if (span.start.file_id == span.end.file_id) {
             // Single file, multiple lines: file.hs:10:5-15:20
             try writer.print("{s}:{d}:{d}-{d}:{d} ", .{
@@ -367,11 +394,15 @@ pub const TerminalRenderer = struct {
             });
         } else {
             // Multiple files: file1.hs:10:5-file2.hs:15:20 (rare, for synthetic errors)
+            const end_path = if (valid)
+                self.path_lookup.get(span.end.file_id) orelse "<unknown>"
+            else
+                "<unknown>";
             try writer.print("{s}:{d}:{d}-{s}:{d}:{d} ", .{
                 path,
                 span.start.line,
                 span.start.column,
-                self.path_lookup.get(span.end.file_id) orelse "<unknown>",
+                end_path,
                 span.end.line,
                 span.end.column,
             });
@@ -401,6 +432,11 @@ pub const TerminalRenderer = struct {
         }
     }
 };
+
+/// True when both endpoints carry real source coordinates.
+fn isValidSpan(span: SourceSpan) bool {
+    return span.start.isValid() and span.end.isValid();
+}
 
 /// Parse a file's content into lines.
 fn parseLines(allocator: std.mem.Allocator, content: []const u8) ![][]const u8 {
@@ -507,4 +543,36 @@ test "TerminalRenderer initializes with lookups" {
 
     try std.testing.expectEqualStrings("test.hs", renderer.path_lookup.get(1).?);
     try std.testing.expectEqualStrings("content", renderer.file_contents.get(1).?);
+}
+
+test "TerminalRenderer: synthetic span does not render against file 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var path_lookup = std.AutoHashMap(FileId, []const u8).init(alloc);
+    defer path_lookup.deinit();
+    try path_lookup.put(0, "RHC/Prim.hs");
+
+    var file_contents = std.AutoHashMap(FileId, []const u8).init(alloc);
+    defer file_contents.deinit();
+    try file_contents.put(0, "module RHC.Prim where\nprimitive = 1\n");
+
+    const renderer = TerminalRenderer.init(&path_lookup, &file_contents);
+    const diag = Diagnostic{
+        .severity = .@"error",
+        .code = .import_cycle,
+        .span = SourceSpan.init(SourcePos.invalid(), SourcePos.invalid()),
+        .message = "import cycle detected: A → B → A",
+    };
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try renderer.render(&out.writer, diag);
+    const rendered = try out.toOwnedSlice();
+
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "import cycle detected") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "RHC/Prim.hs") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "module RHC.Prim") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<unknown>") != null);
 }

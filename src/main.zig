@@ -55,9 +55,6 @@ const DiagnosticCollector = rusholme.diagnostics.diagnostic.DiagnosticCollector;
 const FileId = rusholme.FileId;
 const SourcePos = rusholme.diagnostics.span.SourcePos;
 const SourceSpan = rusholme.diagnostics.span.SourceSpan;
-const renamer_mod = rusholme.renamer.renamer;
-const deriving_mod = rusholme.deriving.deriving;
-const infer_mod = rusholme.tc.infer;
 const htype_mod = rusholme.tc.htype;
 const color_mod = rusholme.cli.color;
 const highlight_mod = rusholme.cli.highlight;
@@ -598,96 +595,41 @@ fn cmdParse(allocator: std.mem.Allocator, io: Io, file_path: []const u8, color_e
 /// Parse, rename, and typecheck a Haskell source file.
 /// Prints each top-level binding's inferred type to stdout as `name :: type`.
 /// Prints structured diagnostics to stderr on any error.
+///
+/// Routes through `CompileEnv` / `compileProgram` (the same front-end as
+/// `rhc build`) so import specifications (`import Prelude ()`, `hiding`,
+/// explicit lists) and the layered boot stack are honoured (#823).
 fn cmdCheck(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
-    const source = readSourceFile(allocator, io, file_path) catch |err| {
-        var stderr_buf: [4096]u8 = undefined;
-        var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
-        const stderr = &stderr_fw.interface;
-        switch (err) {
-            error.FileNotFound => try stderr.print("rhc: file not found: {s}\n", .{file_path}),
-            error.AccessDenied => try stderr.print("rhc: permission denied: {s}\n", .{file_path}),
-            else => try stderr.print("rhc: cannot read file '{s}': {}\n", .{ file_path, err }),
-        }
-        try stderr.flush();
-        std.process.exit(1);
-    };
-    defer allocator.free(source);
-
-    const file_id: FileId = 1;
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    // ── Parse ──────────────────────────────────────────────────────────
-    var lexer = Lexer.init(arena_alloc, source, file_id);
-    var layout = LayoutProcessor.init(arena_alloc, &lexer);
-    var diags = DiagnosticCollector.init();
-    defer diags.deinit(arena_alloc);
-    layout.setDiagnostics(&diags);
+    const compile_env_mod = rusholme.modules.compile_env;
+    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, false);
 
-    var parser = Parser.init(arena_alloc, &layout, &diags) catch {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
+    var effective_pkg_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
+    const default_db = getDefaultPackageDb();
+    if (default_db.len > 0) try effective_pkg_dbs.append(arena_alloc, default_db);
+
+    var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, effective_pkg_dbs.items);
+    var session = &session_result.env;
+    defer session.deinit();
+    if (session_result.result.had_errors) {
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
+        std.process.exit(1);
+    }
+
+    // The user's file is appended last by `assembleSourceModules`.
+    const module_name = source_modules[source_modules.len - 1].module_name;
+    const renamed = session.renamed_modules.get(module_name) orelse {
+        try writeStderr(io, "rhc check: missing renamed module\n");
+        std.process.exit(1);
+    };
+    const module_types = session.module_types.getPtr(module_name) orelse {
+        try writeStderr(io, "rhc check: missing inferred module types\n");
         std.process.exit(1);
     };
 
-    var module = parser.parseModule() catch {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    };
-
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Rename ─────────────────────────────────────────────────────────
-    var u_supply = rusholme.naming.unique.UniqueSupply{};
-    const no_implicit_prelude = module.language_extensions.contains(.NoImplicitPrelude);
-    var rename_env = try renamer_mod.RenameEnv.init(arena_alloc, &u_supply, &diags, no_implicit_prelude);
-    defer rename_env.deinit();
-
-    // ── Load Prelude before user rename ───────────────────────────────
-    // The Prelude must be compiled and its bindings accumulated BEFORE
-    // the user's module is renamed, so that Prelude symbols are in scope
-    // during renaming.
-    var mv_supply = htype_mod.MetaVarSupply{};
-    var ty_env = try rusholme.tc.env.TyEnv.init(arena_alloc);
-    try rusholme.tc.env.initBuiltins(&ty_env, &u_supply, no_implicit_prelude);
-
-    // Respect the NoImplicitPrelude language extension: only load Prelude
-    // when the user has NOT enabled NoImplicitPrelude.
-    var prelude_result: ?PreludeResult = null;
-    if (!no_implicit_prelude) {
-        // Load the Prelude so its functions/operators are available for renaming.
-        // Non-fatal: on failure the check continues with built-in names only.
-        var pipeline_check = rusholme.repl.pipeline.Pipeline.init(arena_alloc, io);
-        prelude_result = loadPrelude(arena_alloc, io, &pipeline_check, &u_supply, &rename_env, &ty_env, &mv_supply, &diags) catch null;
-    }
-
-    try deriving_mod.derive(arena_alloc, &module, &diags);
-    const renamed = try renamer_mod.rename(module, &rename_env);
-
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Typecheck ──────────────────────────────────────────────────────
-    var infer_ctx = infer_mod.InferCtx.init(arena_alloc, &ty_env, &mv_supply, &u_supply, &diags);
-    // Seed class env with Prelude's class declarations and instances (#645).
-    if (prelude_result) |pr| {
-        try infer_ctx.class_env.mergeFrom(&pr.class_env);
-    }
-    var module_types = try infer_mod.inferModule(&infer_ctx, renamed, null);
-    defer module_types.deinit(arena_alloc);
-
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Print results ──────────────────────────────────────────────────
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw: File.Writer = .init(.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
@@ -718,9 +660,10 @@ fn cmdCore(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
     // Compile the user file against the full boot Prelude stack (same path as
     // `rhc build`), so Prelude symbols like `show`/`++` resolve and the dumped
-    // Core reflects what the compiler actually produces. `rhc core` assumes the
-    // implicit Prelude; NoImplicitPrelude programs are not specially handled.
-    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, null);
+    // Core reflects what the compiler actually produces. Implicit-Prelude
+    // injection and explicit import specifications (including
+    // `NoImplicitPrelude`) are honoured by `compileProgram` (#823).
+    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, false);
 
     var effective_pkg_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
     const default_db = getDefaultPackageDb();
@@ -730,7 +673,7 @@ fn cmdCore(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     var session = &session_result.env;
     defer session.deinit();
     if (session_result.result.had_errors) {
-        try renderMultiFileDiagnostics(allocator, io, &session.diags);
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
         std.process.exit(1);
     }
 
@@ -759,7 +702,7 @@ fn cmdGrin(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
     // Compile the user file against the full boot Prelude stack so Prelude
     // symbols resolve (see `cmdCore` / `assembleSourceModules`).
-    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, null);
+    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, false);
 
     var effective_pkg_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
     const default_db = getDefaultPackageDb();
@@ -769,7 +712,7 @@ fn cmdGrin(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     var session = &session_result.env;
     defer session.deinit();
     if (session_result.result.had_errors) {
-        try renderMultiFileDiagnostics(allocator, io, &session.diags);
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
         std.process.exit(1);
     }
 
@@ -795,110 +738,37 @@ fn cmdGrin(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
 /// Parse, check, desugar, lambda-lift, translate to GRIN IR, and emit LLVM IR.
 /// Prints the resulting LLVM IR to stdout.
+///
+/// Routes through `CompileEnv` / `compileProgram` so import specifications
+/// and the full boot Prelude stack are honoured (#823).
 fn cmdLl(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
-    const source = readSourceFile(allocator, io, file_path) catch |err| {
-        var stderr_buf: [4096]u8 = undefined;
-        var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
-        const stderr = &stderr_fw.interface;
-        switch (err) {
-            error.FileNotFound => try stderr.print("rhc: file not found: {s}\n", .{file_path}),
-            error.AccessDenied => try stderr.print("rhc: permission denied: {s}\n", .{file_path}),
-            else => try stderr.print("rhc: cannot read file '{s}': {}\n", .{ file_path, err }),
-        }
-        try stderr.flush();
-        std.process.exit(1);
-    };
-    defer allocator.free(source);
-
-    const file_id: FileId = 1;
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    // ── Parse ──────────────────────────────────────────────────────────
-    var lexer = Lexer.init(arena_alloc, source, file_id);
-    var layout = LayoutProcessor.init(arena_alloc, &lexer);
-    var diags = DiagnosticCollector.init();
-    defer diags.deinit(arena_alloc);
-    layout.setDiagnostics(&diags);
+    const compile_env_mod = rusholme.modules.compile_env;
+    const source_modules = try assembleSourceModules(arena_alloc, io, &.{file_path}, false, false);
 
-    var parser = Parser.init(arena_alloc, &layout, &diags) catch {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    };
-    var module = parser.parseModule() catch {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    };
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
+    var effective_pkg_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
+    const default_db = getDefaultPackageDb();
+    if (default_db.len > 0) try effective_pkg_dbs.append(arena_alloc, default_db);
+
+    var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, effective_pkg_dbs.items);
+    var session = &session_result.env;
+    defer session.deinit();
+    if (session_result.result.had_errors) {
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
         std.process.exit(1);
     }
 
-    // ── Rename ─────────────────────────────────────────────────────────
-    var u_supply = rusholme.naming.unique.UniqueSupply{};
-    const no_implicit_prelude = module.language_extensions.contains(.NoImplicitPrelude);
-    var rename_env = try renamer_mod.RenameEnv.init(arena_alloc, &u_supply, &diags, no_implicit_prelude);
-    defer rename_env.deinit();
-
-    // ── Load Prelude before user rename ───────────────────────────────
-    var mv_supply = htype_mod.MetaVarSupply{};
-    var ty_env = try rusholme.tc.env.TyEnv.init(arena_alloc);
-    try rusholme.tc.env.initBuiltins(&ty_env, &u_supply, no_implicit_prelude);
-
-    // Respect the NoImplicitPrelude language extension: only load Prelude
-    // when the user has NOT enabled NoImplicitPrelude.
-    var prelude_result: ?PreludeResult = null;
-    if (!no_implicit_prelude) {
-        var pipeline_ll = rusholme.repl.pipeline.Pipeline.init(arena_alloc, io);
-        prelude_result = loadPrelude(arena_alloc, io, &pipeline_ll, &u_supply, &rename_env, &ty_env, &mv_supply, &diags) catch null;
-    }
-
-    try deriving_mod.derive(arena_alloc, &module, &diags);
-    const renamed = try renamer_mod.rename(module, &rename_env);
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Typecheck ──────────────────────────────────────────────────────
-    var infer_ctx = infer_mod.InferCtx.init(arena_alloc, &ty_env, &mv_supply, &u_supply, &diags);
-    if (prelude_result) |pr| {
-        try infer_ctx.class_env.mergeFrom(&pr.class_env);
-    }
-    var module_types = try infer_mod.inferModule(&infer_ctx, renamed, null);
-    defer module_types.deinit(arena_alloc);
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Desugar ────────────────────────────────────────────────────────
-    const ext_dict_names: ?*const rusholme.core.desugar.DesugarCtx.DictNameMap = if (prelude_result) |*pr| &pr.dict_names else null;
-    const desugar_result = try rusholme.core.desugar.desugarModule(arena_alloc, renamed, &module_types, &diags, &u_supply, ext_dict_names);
-    const core_prog = desugar_result.program;
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Lambda lift ────────────────────────────────────────────────────
-    const ext_scope_2 = try collectExternalScope(arena_alloc, &module_types);
-    const lift_result_2 = try rusholme.core.lift.lambdaLift(arena_alloc, core_prog, ext_scope_2, 0);
-    const core_lifted = lift_result_2.program;
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
-
-    // ── Translate to GRIN ───────────────────────────────────────────────
-    const grin_result = try rusholme.grin.translate.translateProgram(arena_alloc, core_lifted, null, null, null, null, 0);
+    // ── Lambda lift + GRIN translation of the merged whole-program Core ──
+    // Same front-end output as `rhc grin`: boot modules are source-compiled
+    // into the merged Core, so there is no external scope.
+    const core_prog = session_result.result.core;
+    const lift_result = try rusholme.core.lift.lambdaLift(arena_alloc, core_prog, null, 0);
+    const grin_result = try rusholme.grin.translate.translateProgram(arena_alloc, lift_result.program, null, null, null, null, 0);
     const grin_prog = grin_result.program;
-    if (diags.hasErrors()) {
-        try renderDiagnostics(allocator, io, &diags, file_id, file_path, source);
-        std.process.exit(1);
-    }
+
     // ── Translate to LLVM ──────────────────────────────────────────────
     var registry = rusholme.backend.grin_to_llvm.TagRegistry.init();
     defer registry.deinit(arena_alloc);
@@ -947,84 +817,6 @@ fn cmdRepl(allocator: std.mem.Allocator, io: Io, server_mode: bool) !void {
     }
 }
 
-/// Load and compile the Prelude module, accumulating its bindings into
-/// the rename and type environments. Returns error if loading fails
-/// but makes a best-effort to continue execution (Prelude loading is
-/// non-fatal, preserving CLI usability).
-/// Result of loading the Prelude, carrying the class environment and
-/// dictionary names so that downstream commands can seed their InferCtx
-/// and desugarer with Prelude-provided class instances.
-const PreludeResult = struct {
-    class_env: rusholme.tc.class_env.ClassEnv,
-    dict_names: rusholme.core.desugar.DesugarCtx.DictNameMap,
-};
-
-fn loadPrelude(
-    arena_alloc: std.mem.Allocator,
-    io: Io,
-    pipeline: *rusholme.repl.pipeline.Pipeline,
-    u_supply: *rusholme.naming.unique.UniqueSupply,
-    rename_env: *renamer_mod.RenameEnv,
-    ty_env: *rusholme.tc.env.TyEnv,
-    mv_supply: *htype_mod.MetaVarSupply,
-    diags: *DiagnosticCollector,
-) !PreludeResult {
-    const prelude_path = getPreludePath();
-
-    // Push scope frames for Prelude bindings (so they persist across parsing).
-    rename_env.scope.push() catch return .{
-        .class_env = rusholme.tc.class_env.ClassEnv.init(arena_alloc),
-        .dict_names = .empty,
-    };
-    errdefer rename_env.scope.pop();
-
-    ty_env.push() catch {
-        rename_env.scope.pop();
-        return .{
-            .class_env = rusholme.tc.class_env.ClassEnv.init(arena_alloc),
-            .dict_names = .empty,
-        };
-    };
-    errdefer ty_env.pop();
-
-    const prelude_source = readSourceFile(arena_alloc, io, prelude_path) catch |err| {
-        // error.FileNotFound is non-fatal — we continue without Prelude
-        // The errdefer will clean up scopes for us
-        if (err == error.FileNotFound) return .{
-            .class_env = rusholme.tc.class_env.ClassEnv.init(arena_alloc),
-            .dict_names = .empty,
-        };
-        return err;
-    };
-
-    const result = try pipeline.compileModule(
-        prelude_source,
-        0, // file_id 0 for Prelude
-        u_supply,
-        rename_env,
-        ty_env,
-        mv_supply,
-        diags,
-        null, // no external arities yet
-        null, // no external con_map yet
-        null, // no external class_env yet
-        null, // no external dict_names yet
-        null, // no external type_con_names yet
-        null, // single-module loadPrelude: no shared SpecialiseEnv
-    );
-    // Prelude bindings are now accumulated in rename_env and ty_env.
-    // Return the class env and dict names so callers can seed their
-    // InferCtx and desugarer with Prelude-provided instances (#645).
-    return .{
-        .class_env = result.class_env,
-        .dict_names = result.dict_names,
-    };
-}
-
-/// Supports the following backends:
-/// - native: compiles to native executable via LLVM
-/// - wasm: compiles to WebAssembly binary (.wasm)
-/// - jit, c: not yet implemented
 /// Assemble the source-module list a multi-module compile needs: the boot
 /// Prelude stack (`RHC.Prim` → … → `Prelude`, in dependency order, skipping any
 /// the user shadows by module name) followed by the user's own files, with
@@ -1034,15 +826,17 @@ fn loadPrelude(
 /// layered Prelude — without it, dumps compiled a user file against only
 /// `lib/Prelude.hs`, leaving `show`, `++`, etc. unbound.
 ///
-/// `artifact_dir` only affects whether boot modules carry a `source_path` (used
-/// to auto-write `.rhi`); pass `null` for dumps. A missing boot module warns and
-/// is skipped; an unreadable user file is fatal (exits).
+/// `cache_boot_sources` explicitly controls whether boot modules carry a
+/// `source_path` (used by `compileProgram` to read/write sibling `.rhi`
+/// caches). Read-only commands (`check`, `core`, `grin`, `ll`) pass `false`
+/// so they never write `.rhi` artifacts into the source tree. A missing boot
+/// module warns and is skipped; an unreadable user file is fatal (exits).
 fn assembleSourceModules(
     arena_alloc: std.mem.Allocator,
     io: Io,
     file_paths: []const []const u8,
     no_boot: bool,
-    artifact_dir: ?[]const u8,
+    cache_boot_sources: bool,
 ) std.mem.Allocator.Error![]rusholme.modules.compile_env.SourceModule {
     const compile_env_mod = rusholme.modules.compile_env;
     var source_modules: std.ArrayListUnmanaged(compile_env_mod.SourceModule) = .empty;
@@ -1053,7 +847,9 @@ fn assembleSourceModules(
         try user_module_names.put(arena_alloc, mod_name, {});
     }
 
-    var next_file_id: u32 = 0;
+    // Start at 1: FileId 0 is the sentinel carried by `SourcePos.invalid()`,
+    // so it must never alias a real module in diagnostic lookup tables.
+    var next_file_id: u32 = 1;
     if (!no_boot) {
         for (boot_modules) |boot| {
             if (user_module_names.contains(boot.module_name)) continue;
@@ -1063,7 +859,8 @@ fn assembleSourceModules(
                     .module_name = boot.module_name,
                     .source = boot_source,
                     .file_id = next_file_id,
-                    .source_path = if (artifact_dir == null) boot_path else null,
+                    .source_path = if (cache_boot_sources) boot_path else null,
+                    .display_path = boot_path,
                 });
                 next_file_id += 1;
             } else |err| {
@@ -1098,6 +895,7 @@ fn assembleSourceModules(
             .module_name = mod_name,
             .source = source,
             .file_id = next_file_id,
+            .display_path = fp,
         });
         next_file_id += 1;
     }
@@ -1146,14 +944,14 @@ fn cmdBuild(
     // the *fresh* per-module GRIN, and cached modules contribute none, so a
     // cache-only force module would be incomplete and fail to link (full
     // cache-only codegen is tracked separately).
-    const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir);
+    const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir == null);
 
     var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, effective_pkg_dbs.items);
     var session = &session_result.env;
     defer session.deinit();
 
     if (session_result.result.had_errors) {
-        try renderMultiFileDiagnostics(allocator, io, &session.diags);
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
         std.process.exit(1);
     }
 
@@ -1161,7 +959,7 @@ fn cmdBuild(
     // build succeeds. Errors were handled above, so anything left in the
     // collector is warning-severity only.
     if (session.diags.diagnostics.items.len > 0) {
-        try renderMultiFileDiagnostics(allocator, io, &session.diags);
+        try renderMultiFileDiagnostics(allocator, io, &session.diags, source_modules);
     }
 
     const module_order = session_result.result.module_order;
@@ -2013,34 +1811,61 @@ fn emitCliErrorFmt(
         .span = SourceSpan.init(pos, pos),
         .message = message,
     });
-    try renderMultiFileDiagnostics(allocator, io, &diags);
+    try renderMultiFileDiagnostics(allocator, io, &diags, null);
 }
 
-/// Render diagnostics from a multi-file compilation (no source text available).
+/// Render diagnostics from a multi-file compilation.
 ///
-/// Used by `cmdBuild` after `compileProgram`, which accumulates diagnostics
-/// across multiple source files.  Without per-file source text we fall back
-/// to printing the raw diagnostic messages.
+/// Used by `cmdCheck`/`cmdCore`/`cmdGrin`/`cmdLl`/`cmdBuild` after
+/// `compileProgram`, which accumulates diagnostics across multiple source
+/// files. When `source_modules` is supplied, each diagnostic is rendered
+/// through `TerminalRenderer` with its file path, source line, and snippet
+/// (using `display_path` to map `file_id` back to the user-facing path). If
+/// no source map is available for a diagnostic's file we fall back to the
+/// plain message-only format.
 fn renderMultiFileDiagnostics(
     allocator: std.mem.Allocator,
     io: Io,
     diags: *DiagnosticCollector,
+    source_modules: ?[]const rusholme.modules.compile_env.SourceModule,
 ) !void {
     var stderr_buf: [4096]u8 = undefined;
     var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
     const stderr = &stderr_fw.interface;
 
+    var path_lookup = std.AutoHashMap(FileId, []const u8).init(allocator);
+    defer path_lookup.deinit();
+    var file_contents = std.AutoHashMap(FileId, []const u8).init(allocator);
+    defer file_contents.deinit();
+    var have_sources = false;
+    if (source_modules) |mods| {
+        for (mods) |mod| {
+            try path_lookup.put(mod.file_id, mod.display_path orelse mod.module_name);
+            try file_contents.put(mod.file_id, mod.source);
+        }
+        have_sources = mods.len > 0;
+    }
+    const renderer = TerminalRenderer.init(&path_lookup, &file_contents);
+
     const sorted = diags.getAll(allocator) catch diags.diagnostics.items;
     defer if (sorted.ptr != diags.diagnostics.items.ptr) allocator.free(sorted);
 
     for (sorted) |diag| {
-        const sev = switch (diag.severity) {
-            .@"error" => "error",
-            .warning => "warning",
-            .info => "info",
-            .hint => "hint",
-        };
-        try stderr.print("{s}[{s}]: {s}\n", .{ sev, diag.code.code(), diag.message });
+        if (have_sources and
+            diag.span.start.isValid() and diag.span.end.isValid() and
+            path_lookup.contains(diag.span.start.file_id) and
+            file_contents.contains(diag.span.start.file_id))
+        {
+            try renderer.render(stderr, diag);
+        } else {
+            const sev = switch (diag.severity) {
+                .@"error" => "error",
+                .warning => "warning",
+                .info => "info",
+                .hint => "hint",
+            };
+            try stderr.print("{s}[{s}]: {s}\n", .{ sev, diag.code.code(), diag.message });
+        }
     }
 
     const err_count = diags.errorCount();
@@ -2051,18 +1876,6 @@ fn renderMultiFileDiagnostics(
         });
     }
     try stderr.flush();
-}
-
-/// Collect unique IDs from the type environment's schemes map so that the
-/// lambda lifter treats imported/Prelude names as globally in-scope rather
-/// than capturing them as free variables of nested lambdas.
-fn collectExternalScope(alloc: std.mem.Allocator, module_types: *const infer_mod.ModuleTypes) ![]const u64 {
-    var ids = std.ArrayListUnmanaged(u64).empty;
-    var it = module_types.schemes.iterator();
-    while (it.next()) |entry| {
-        try ids.append(alloc, entry.key_ptr.value);
-    }
-    return try ids.toOwnedSlice(alloc);
 }
 
 /// Render all collected diagnostics to stderr using the terminal renderer.
@@ -2149,6 +1962,20 @@ fn writeArtifactRhi(
     defer alloc.free(rhi_path);
     try ensureParentDirs(io, rhi_path);
     try rusholme.modules.mod_iface.writeRhiToDisk(alloc, io, rhi_path, iface);
+}
+
+test "assembleSourceModules: read-only mode leaves boot cache paths unset" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const modules = try assembleSourceModules(alloc, testing.io, &.{}, false, false);
+    try testing.expect(modules.len > 0);
+    for (modules) |mod| {
+        try testing.expect(mod.file_id != 0);
+        try testing.expect(mod.source_path == null);
+        try testing.expect(mod.display_path != null);
+    }
 }
 
 test "artifactStem: dots become path separators under artifact_dir" {
