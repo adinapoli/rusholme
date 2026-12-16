@@ -39,8 +39,7 @@ copyright notice. The GHC licence file is at
 
 ## Selection Criteria
 
-For Rusholme's current stage (parser + lexer complete, no type checker or code
-generation yet), we selected programs that:
+For the initial parser/lexer import, we selected programs that:
 
 1. **Use only Haskell 2010 features** — no GHC extensions (unless tagged skip).
 2. **Are short** — under 20 lines, to keep golden tests readable.
@@ -72,22 +71,23 @@ require a runtime.
 | `ghc_014_type_synonym.hs` | Type synonyms | Active |
 | `ghc_015_tuples.hs` | Tuple types and expressions | **Skip** (not yet implemented) |
 
-### End-to-end tests (`tests/e2e/`) — parse + expected output
+### End-to-end tests (`tests/e2e/`) — compile-and-run + expected stdout
 
-These will eventually test the full pipeline (parse → compile → run). For now
-they are all tagged **skip** because the runtime does not exist yet. Each `.hs`
-file has a corresponding `.stdout` with expected output.
+These exercise the full pipeline (parse → typecheck → compile → run) and diff
+the program's stdout against the `.stdout` sidecar. Each `.hs` file has a
+corresponding `.stdout` with expected output; tests that are still blocked carry
+a `skip:` directive in a `.properties` sidecar citing the tracking issue.
 
 | File | Feature exercised | Status |
 |---|---|---|
-| `ghc_001_negative_literal.hs` | Negative literals | Skip |
-| `ghc_002_nested_where.hs` | Nested `where` clauses | Skip |
-| `ghc_003_sk_combinators.hs` | Higher-order functions (S/K combinators) | Skip |
-| `ghc_004_length.hs` | List literals, `length` | Skip |
-| `ghc_005_arithmetic.hs` | Integer arithmetic | Skip |
-| `ghc_006_infinite_list.hs` | Infinite lists, `take` | Skip |
-| `ghc_007_tree.hs` | ADTs, recursion, `max` | Skip |
-| `ghc_008_list_comprehension.hs` | List comprehensions | Skip |
+| `ghc_001_negative_literal.hs` | Negative literals | Active |
+| `ghc_002_nested_where.hs` | Nested `where` clauses | **Skip** (#1004: where-bound function over-applying a function-valued argument; related #664) |
+| `ghc_003_sk_combinators.hs` | Higher-order functions (S/K combinators) | Active |
+| `ghc_004_length.hs` | List literals, `length` | Active |
+| `ghc_005_arithmetic.hs` | Integer arithmetic | Active |
+| `ghc_006_infinite_list.hs` | Infinite lists, `take` | **Skip** (#1003: local `where` PatBind signature ignored) |
+| `ghc_007_tree.hs` | ADTs, recursion, `max` | Active |
+| `ghc_008_list_comprehension.hs` | List comprehensions | Active |
 
 ### Sources
 
@@ -134,8 +134,8 @@ Haskell source files.
    corresponding test.
 
 3. **Activate e2e tests incrementally** as the runtime pipeline is built out.
-   Each e2e test already has its expected `.stdout`; a future e2e runner just
-   needs to compile-and-run then diff the output.
+   Each e2e test has its expected `.stdout`; the e2e runner compiles and runs
+   the program, then diffs stdout.
 
 4. **Respect GHC's BSD-3-Clause licence** by keeping attribution in this
    document and not stripping copyright headers from any imported files.
