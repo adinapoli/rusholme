@@ -179,6 +179,7 @@
 | [#620](https://github.com/adinapoli/rusholme/issues/620) | Unit tests with JIT eval must disable show-wrapping to avoid IPC deadlock | — | :white_circle: |
 | [#932](https://github.com/adinapoli/rusholme/issues/932) | repl-tests run step prints "failed command" on a passing build and corrupts progress output | — | :white_circle: |
 | [#1005](https://github.com/adinapoli/rusholme/issues/1005) | testing: audit stale skip:/xfail: directives in golden and e2e properties files | — | :white_circle: |
+| [#1023](https://github.com/adinapoli/rusholme/issues/1023) | tests: strengthen --no-color/structured-CLI-diagnostic coverage for rhc parse | — | :white_circle: |
 
 ### Epic [#106](https://github.com/adinapoli/rusholme/issues/106): Zero-Leak Compiler
 
@@ -266,6 +267,9 @@
 | [#823](https://github.com/adinapoli/rusholme/issues/823) | parser: accept T(..) and T(C1, C2) constructor lists in import specs | — | :yellow_circle: |
 | [#991](https://github.com/adinapoli/rusholme/issues/991) | frontend: validate import lists and parse class method sublists (C(m1,m2), invalid T(..), unexported names) | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
 | [#1002](https://github.com/adinapoli/rusholme/issues/1002) | parser: empty module body (`module M () where` with no declarations) fails to parse | — | :white_circle: |
+| [#1021](https://github.com/adinapoli/rusholme/issues/1021) | pretty-printer: non-ASCII string literals escape raw UTF-8 bytes, breaking round-trip | — | :white_circle: |
+| [#1024](https://github.com/adinapoli/rusholme/issues/1024) | parser/renamer: infix data constructor declarations (`data Size = Int :+: Int`) are not resolved | — | :white_circle: |
+| [#1025](https://github.com/adinapoli/rusholme/issues/1025) | pretty-printer: drops parentheses around operator names in import/export specs | — | :white_circle: |
 
 
 ### CLI
@@ -273,9 +277,10 @@
 | # | Issue | Deps | Status |
 |---|-------|------|--------|
 | [#142](https://github.com/adinapoli/rusholme/issues/142) | Implement rhc CLI with parse subcommand | [#28](https://github.com/adinapoli/rusholme/issues/28), [#33](https://github.com/adinapoli/rusholme/issues/33), [#20](https://github.com/adinapoli/rusholme/issues/20) | :green_circle: |
-| [#144](https://github.com/adinapoli/rusholme/issues/144) | Syntax highlighting for pretty-printed AST output | [#142](https://github.com/adinapoli/rusholme/issues/142) | :white_circle: |
+| [#144](https://github.com/adinapoli/rusholme/issues/144) | Syntax highlighting for pretty-printed AST output | [#142](https://github.com/adinapoli/rusholme/issues/142) | :green_circle: |
 | [#145](https://github.com/adinapoli/rusholme/issues/145) | Shell completion (bash/zsh/fish) for rhc CLI | [#142](https://github.com/adinapoli/rusholme/issues/142) | :white_circle: |
 | [#1000](https://github.com/adinapoli/rusholme/issues/1000) | rhc build: parse error in an imported module is lost, falls through to linker undefined reference to main | — | :white_circle: |
+| [#1022](https://github.com/adinapoli/rusholme/issues/1022) | cli: diagnostics render ANSI ignoring --no-color/NO_COLOR/--color policy | [#144](https://github.com/adinapoli/rusholme/issues/144) | :white_circle: |
 
 ### Research: Cross-cutting Decisions
 
@@ -329,6 +334,8 @@
 | [#912](https://github.com/adinapoli/rusholme/issues/912) | NoImplicitPrelude modules cannot use overloaded literals via custom fromInteger | [#140](https://github.com/adinapoli/rusholme/issues/140) | :white_circle: |
 | [#992](https://github.com/adinapoli/rusholme/issues/992) | frontend: resolve type/class names in signatures against import-filtered scope and diagnose out-of-scope names | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
 | [#1003](https://github.com/adinapoli/rusholme/issues/1003) | typechecker: local where/let PatBind type signatures are ignored | [#183](https://github.com/adinapoli/rusholme/issues/183) | :white_circle: |
+| [#1017](https://github.com/adinapoli/rusholme/issues/1017) | typechecker: let-binding of a polymorphic-argument application over-generalises under a signature | — | :white_circle: |
+| [#1018](https://github.com/adinapoli/rusholme/issues/1018) | compiler: honour bang patterns as strictness annotations | — | :white_circle: |
 
 ### Epic [#5](https://github.com/adinapoli/rusholme/issues/5): Core IR (System F_C)
 
@@ -495,12 +502,12 @@
 | [#948](https://github.com/adinapoli/rusholme/issues/948) | Class default methods crash when reached through a context-carrying instance dictionary (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#951](https://github.com/adinapoli/rusholme/issues/951) | `Eq` and `Ord` have no default methods — every instance must define all of them (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
 | [#952](https://github.com/adinapoli/rusholme/issues/952) | No `Eq`/`Ord` instances for lists, `Maybe`, `Either`, `Ordering` or tuples (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#951](https://github.com/adinapoli/rusholme/issues/951), [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
-| [#954](https://github.com/adinapoli/rusholme/issues/954) | `foldl'` is not strict — there is no `seq` primop and bang patterns are discarded (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928) | :white_circle: |
+| [#954](https://github.com/adinapoli/rusholme/issues/954) | `foldl'` is not strict — there is no `seq` primop and bang patterns are discarded (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928) | :yellow_circle: |
 | [#972](https://github.com/adinapoli/rusholme/issues/972) | `div`/`mod` truncate toward zero instead of negative infinity (H2010 §6.4.2) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :green_circle: |
 | [#958](https://github.com/adinapoli/rusholme/issues/958) | parser: a tuple whose first component is an infix application fails to parse (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#962](https://github.com/adinapoli/rusholme/issues/962) | Instances are identified by line/column only, so instances in different modules collide (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889) | :green_circle: |
 | [#961](https://github.com/adinapoli/rusholme/issues/961) | Parse errors are discarded by the multi-module parse phase, surfacing as misleading downstream errors | — | :green_circle: |
-| [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :yellow_circle: |
+| [#964](https://github.com/adinapoli/rusholme/issues/964) | `__rhc_force` dispatch is a whole-program tag switch — per-force cost grows with library size (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#865](https://github.com/adinapoli/rusholme/issues/865) | :green_circle: |
 | [#973](https://github.com/adinapoli/rusholme/issues/973) | REPL boot set omits Data.Char: a `Data.List → Data.Char` import silently drops the whole module (`++` unknown) (found while implementing [#970](https://github.com/adinapoli/rusholme/issues/970)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :green_circle: |
 | [#767](https://github.com/adinapoli/rusholme/issues/767) | ccall: derive C signatures from declared Haskell types (drop RTS symbol allowlist) | [#536](https://github.com/adinapoli/rusholme/issues/536) | :white_circle: |
 | [#787](https://github.com/adinapoli/rusholme/issues/787) | rts: growable shadow-stack buffer (replace fixed 8 MB cap) | [#780](https://github.com/adinapoli/rusholme/issues/780) | :white_circle: |
@@ -519,6 +526,9 @@
 | [#994](https://github.com/adinapoli/rusholme/issues/994) | backend: primop dispatch matches by Name.base — user bindings with a primop base name can be shadowed | — | :white_circle: |
 | [#1004](https://github.com/adinapoli/rusholme/issues/1004) | codegen: where-bound function over-applying a function-valued argument prints heap pointer | [#664](https://github.com/adinapoli/rusholme/issues/664) | :white_circle: |
 | [#1008](https://github.com/adinapoli/rusholme/issues/1008) | backend: prune force/apply dispatch tags by reachability and outline __rhc_apply bodies | [#964](https://github.com/adinapoli/rusholme/issues/964) | :white_circle: |
+| [#1011](https://github.com/adinapoli/rusholme/issues/1011) | AOT segfault when a thunk evaluates to a partial application/closure | [#764](https://github.com/adinapoli/rusholme/issues/764) | :white_circle: |
+| [#1012](https://github.com/adinapoli/rusholme/issues/1012) | reusing an IO action passed as a function parameter performs its effect only once | [#939](https://github.com/adinapoli/rusholme/issues/939) | :white_circle: |
+| [#1019](https://github.com/adinapoli/rusholme/issues/1019) | backend: per-class tag-region capacities and all-P apply dispatch density across incremental batches | [#964](https://github.com/adinapoli/rusholme/issues/964) | :white_circle: |
 
 ### Epic [#515](https://github.com/adinapoli/rusholme/issues/515): Support Laziness (Call-by-Need Evaluation)
 
@@ -535,6 +545,7 @@
 | [#519](https://github.com/adinapoli/rusholme/issues/519) | Call-by-need for top-level CAFs (Constant Applicative Forms) | — | :white_circle: |
 | [#521](https://github.com/adinapoli/rusholme/issues/521) | Blackhole detection for self-referential thunk forcing | — | :white_circle: |
 | [#913](https://github.com/adinapoli/rusholme/issues/913) | GRIN: nested-application arguments in lazy positions are evaluated eagerly | — | :white_circle: |
+| [#1013](https://github.com/adinapoli/rusholme/issues/1013) | function arguments are evaluated eagerly — `const 7 (error "boom")` throws instead of returning 7 | — | :white_circle: |
 
 ---
 
@@ -723,6 +734,8 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#977](https://github.com/adinapoli/rusholme/issues/977) | REPL segfaults on higher-order expressions (`map (*2)`, `maybe 0 id`, `flip const 1 2`) | — | :white_circle: |
 | [#987](https://github.com/adinapoli/rusholme/issues/987) | repl: stdout redirected to a regular file is overwritten/corrupted (positional writer restarts at offset 0) | — | :white_circle: |
 | [#997](https://github.com/adinapoli/rusholme/issues/997) | repl/jit: rts_error terminates the REPL process instead of being contained as a structured error | [#976](https://github.com/adinapoli/rusholme/issues/976) | :white_circle: |
+| [#1014](https://github.com/adinapoli/rusholme/issues/1014) | REPL segfaults after evaluation followed by a new declaration and another evaluation | [#964](https://github.com/adinapoli/rusholme/issues/964) | :white_circle: |
+| [#1020](https://github.com/adinapoli/rusholme/issues/1020) | repl: roll back session state when JIT declaration registration fails | [#964](https://github.com/adinapoli/rusholme/issues/964) | :white_circle: |
 
 ### Epic: Multi-Backend Architecture
 
