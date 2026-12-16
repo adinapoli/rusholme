@@ -264,9 +264,9 @@
 | [#543](https://github.com/adinapoli/rusholme/issues/543) | Layout processor injects virtual tokens inside parenthesized contexts | [#26](https://github.com/adinapoli/rusholme/issues/26) | :green_circle: |
 | [#736](https://github.com/adinapoli/rusholme/issues/736) | desugar: LeftSection / RightSection / Negate still emit placeholder Vars | [#149](https://github.com/adinapoli/rusholme/issues/149) | :green_circle: |
 | [#737](https://github.com/adinapoli/rusholme/issues/737) | typechecker: remove dead LeftSection/RightSection/Negate arms after #736 | [#736](https://github.com/adinapoli/rusholme/issues/736) | :white_circle: |
-| [#823](https://github.com/adinapoli/rusholme/issues/823) | parser: accept T(..) and T(C1, C2) constructor lists in import specs | — | :yellow_circle: |
+| [#823](https://github.com/adinapoli/rusholme/issues/823) | parser: accept T(..) and T(C1, C2) constructor lists in import specs | — | :green_circle: |
 | [#991](https://github.com/adinapoli/rusholme/issues/991) | frontend: validate import lists and parse class method sublists (C(m1,m2), invalid T(..), unexported names) | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
-| [#1002](https://github.com/adinapoli/rusholme/issues/1002) | parser: empty module body (`module M () where` with no declarations) fails to parse | — | :white_circle: |
+| [#1002](https://github.com/adinapoli/rusholme/issues/1002) | parser: empty module body (`module M () where` with no declarations) fails to parse | — | :green_circle: |
 | [#1021](https://github.com/adinapoli/rusholme/issues/1021) | pretty-printer: non-ASCII string literals escape raw UTF-8 bytes, breaking round-trip | — | :white_circle: |
 | [#1024](https://github.com/adinapoli/rusholme/issues/1024) | parser/renamer: infix data constructor declarations (`data Size = Int :+: Int`) are not resolved | — | :white_circle: |
 | [#1025](https://github.com/adinapoli/rusholme/issues/1025) | pretty-printer: drops parentheses around operator names in import/export specs | — | :white_circle: |
@@ -502,7 +502,7 @@
 | [#948](https://github.com/adinapoli/rusholme/issues/948) | Class default methods crash when reached through a context-carrying instance dictionary (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#951](https://github.com/adinapoli/rusholme/issues/951) | `Eq` and `Ord` have no default methods — every instance must define all of them (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
 | [#952](https://github.com/adinapoli/rusholme/issues/952) | No `Eq`/`Ord` instances for lists, `Maybe`, `Either`, `Ordering` or tuples (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#951](https://github.com/adinapoli/rusholme/issues/951), [#948](https://github.com/adinapoli/rusholme/issues/948) | :green_circle: |
-| [#954](https://github.com/adinapoli/rusholme/issues/954) | `foldl'` is not strict — there is no `seq` primop and bang patterns are discarded (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928) | :yellow_circle: |
+| [#954](https://github.com/adinapoli/rusholme/issues/954) | `foldl'` is not strict — there is no `seq` primop and bang patterns are discarded (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#928](https://github.com/adinapoli/rusholme/issues/928) | :green_circle: |
 | [#972](https://github.com/adinapoli/rusholme/issues/972) | `div`/`mod` truncate toward zero instead of negative infinity (H2010 §6.4.2) (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#970](https://github.com/adinapoli/rusholme/issues/970) | :green_circle: |
 | [#958](https://github.com/adinapoli/rusholme/issues/958) | parser: a tuple whose first component is an infix application fails to parse (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | — | :green_circle: |
 | [#962](https://github.com/adinapoli/rusholme/issues/962) | Instances are identified by line/column only, so instances in different modules collide (epic [#845](https://github.com/adinapoli/rusholme/issues/845)) | [#889](https://github.com/adinapoli/rusholme/issues/889) | :green_circle: |
@@ -577,7 +577,7 @@
 | [#436](https://github.com/adinapoli/rusholme/issues/436) | design: use LLVM bitcode (`.bc`) as per-module backend artifact | [#366](https://github.com/adinapoli/rusholme/issues/366), [#368](https://github.com/adinapoli/rusholme/issues/368) | :green_circle: |
 | [#433](https://github.com/adinapoli/rusholme/issues/433) | Research: Definition-level inter-module dependency graph (beyond `.hs-boot`) | [#366](https://github.com/adinapoli/rusholme/issues/366), [#367](https://github.com/adinapoli/rusholme/issues/367), [#368](https://github.com/adinapoli/rusholme/issues/368) | :green_circle: |
 | [#453](https://github.com/adinapoli/rusholme/issues/453) | backend: .bc artifacts use path-inferred name instead of declared module name | [#436](https://github.com/adinapoli/rusholme/issues/436) | :white_circle: |
-| [#989](https://github.com/adinapoli/rusholme/issues/989) | import specs: wired-in Prelude names ignore Prelude import lists/hiding | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
+| [#989](https://github.com/adinapoli/rusholme/issues/989) | import specs: wired-in Prelude names ignore Prelude import lists/hiding | [#823](https://github.com/adinapoli/rusholme/issues/823) | :green_circle: |
 | [#990](https://github.com/adinapoli/rusholme/issues/990) | renamer: qualified imports and as-aliases are not resolved | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
 | [#998](https://github.com/adinapoli/rusholme/issues/998) | modules: import specs are not applied to interface re-export construction | [#823](https://github.com/adinapoli/rusholme/issues/823) | :white_circle: |
 
