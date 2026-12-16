@@ -827,9 +827,9 @@ test "Layout: multi-line let qualifier inside list comprehension" {
     // multiple lines; its bindings follow the ordinary column rules (a `v_semi`
     // between aligned bindings), and the matching `]` closes the context.  The
     // continuation `b` is padded so it aligns exactly under the first binding
-    // `a` (kw_let is at col 33, so `a` is at col 37 → 36 leading spaces).
+    // `a` (kw_let starts at col 32, so `a` is at col 36 → 35 leading spaces).
     const allocator = std.testing.allocator;
-    const src = "  print [a + b | x <- [1,2,3], let a = x\n" ++ (" " ** 36) ++ "b = x]";
+    const src = "  print [a + b | x <- [1,2,3], let a = x\n" ++ (" " ** 35) ++ "b = x]";
     var lexer = Lexer.init(allocator, src, 0);
     var layout = LayoutProcessor.init(allocator, &lexer);
     defer layout.deinit();

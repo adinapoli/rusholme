@@ -10,6 +10,12 @@ pub const diagnostics = struct {
     pub const json = @import("diagnostics/json.zig");
 };
 
+// CLI helpers (rendering only; not part of the compiler pipeline)
+pub const cli = struct {
+    pub const color = @import("cli/color.zig");
+    pub const highlight = @import("cli/highlight.zig");
+};
+
 // Frontend
 pub const frontend = struct {
     pub const lexer = @import("frontend/lexer.zig");
@@ -131,6 +137,7 @@ test {
     testing.refAllDecls(@This());
     // Nested struct modules need explicit referencing
     testing.refAllDecls(diagnostics);
+    testing.refAllDecls(cli);
     testing.refAllDecls(frontend);
     testing.refAllDecls(naming);
     testing.refAllDecls(renamer);

@@ -389,7 +389,7 @@ pub const Lexer = struct {
             '[' => {
                 _ = self.advance();
                 // Check for quasiquotation: [name| ... |]
-                const after_bracket_pos = self.pos;
+                const after_bracket = self.mark();
                 const next = self.peek() orelse {
                     return LocatedToken.init(.open_bracket, span_mod.SourceSpan.init(start_pos, self.currentPos()));
                 };
@@ -406,8 +406,8 @@ pub const Lexer = struct {
                         // Now scan everything up to |] as raw string content
                         return self.scanQuasiQuote(start_pos);
                     }
-                    // Not a quasiquotation, backtrack
-                    self.pos = after_bracket_pos;
+                    // Not a quasiquotation, backtrack position and location.
+                    self.rewind(after_bracket);
                     return LocatedToken.init(.open_bracket, span_mod.SourceSpan.init(start_pos, self.currentPos()));
                 }
                 return LocatedToken.init(.open_bracket, span_mod.SourceSpan.init(start_pos, self.currentPos()));
@@ -517,6 +517,24 @@ pub const Lexer = struct {
 
     fn currentPos(self: Lexer) SourcePos {
         return SourcePos.init(self.file_id, self.line, self.column);
+    }
+
+    /// Saved lexer cursor for bounded lookahead. Keeps byte position, line,
+    /// and column in lockstep so backtracking never leaves stale spans behind.
+    const Mark = struct {
+        pos: u32,
+        line: u32,
+        column: u32,
+    };
+
+    fn mark(self: *const Lexer) Mark {
+        return .{ .pos = self.pos, .line = self.line, .column = self.column };
+    }
+
+    fn rewind(self: *Lexer, saved: Mark) void {
+        self.pos = saved.pos;
+        self.line = saved.line;
+        self.column = saved.column;
     }
 
     fn isAtEnd(self: Lexer) bool {
@@ -830,6 +848,7 @@ pub const Lexer = struct {
 
     fn scanEscapeSequence(self: *Lexer) !?u21 {
         _ = self.advance(); // consume '\\'
+        const escape_start = self.mark();
         const c = self.advance() orelse return error.UnterminatedLiteral;
 
         switch (c) {
@@ -851,7 +870,7 @@ pub const Lexer = struct {
                 return error.InvalidEscape;
             },
             '0'...'9' => {
-                self.pos -= 1; // Put back for parseInt
+                self.rewind(escape_start); // Put back for parseInt
                 const start_idx = self.pos;
                 var count: usize = 0;
                 while (count < 3 and !self.isAtEnd() and std.ascii.isDigit(self.peek().?)) : (count += 1) {
@@ -881,7 +900,7 @@ pub const Lexer = struct {
             },
             '&' => return null, // Special case for nul-escape separator
             'N', 'S', 'E', 'B', 'H', 'L', 'V', 'F', 'C', 'D', 'U' => {
-                self.pos -= 1; // Put back to scan mnemonic
+                self.rewind(escape_start); // Put back to scan mnemonic
                 const start_idx = self.pos;
                 while (!self.isAtEnd() and std.ascii.isUpper(self.peek().?)) {
                     _ = self.advance();
@@ -994,7 +1013,7 @@ pub const Lexer = struct {
             // Check for |] end marker (but only at a position that makes sense)
             if (self.peek() == '|') {
                 // Save current position in case we need to backtrack
-                const content_start = self.pos;
+                const content_start = self.mark();
                 _ = self.advance(); // consume |
                 if (!self.isAtEnd() and self.peek() == ']') {
                     // Found |] - end of quasiquotation
@@ -1006,7 +1025,7 @@ pub const Lexer = struct {
                     return LocatedToken.init(.{ .lit_string = str }, span_mod.SourceSpan.init(start_pos, end_pos));
                 }
                 // Not |], restore position and add | to content
-                self.pos = content_start;
+                self.rewind(content_start);
             }
 
             // Append the next byte (including newlines and any character)
@@ -1585,4 +1604,98 @@ test "lexer: {- ... -} is still a block comment (skipped)" {
     const tok = lexer.nextToken();
     // The block comment is skipped; first real token is the varid `foo`
     try std.testing.expect(std.meta.activeTag(tok.token) == .varid);
+}
+
+test "lexer spans: bracket lookahead restores position and location" {
+    var lexer = Lexer.init(std.testing.allocator, "[Int] [x]", 1);
+
+    const open1 = lexer.nextToken();
+    try std.testing.expect(std.meta.activeTag(open1.token) == .open_bracket);
+    try std.testing.expectEqual(@as(u32, 1), open1.span.start.column);
+    try std.testing.expectEqual(@as(u32, 2), open1.span.end.column);
+
+    const int_tok = lexer.nextToken();
+    try std.testing.expectEqualStrings("Int", int_tok.token.conid);
+    try std.testing.expectEqual(@as(u32, 2), int_tok.span.start.column);
+    try std.testing.expectEqual(@as(u32, 5), int_tok.span.end.column);
+
+    const close1 = lexer.nextToken();
+    try std.testing.expect(std.meta.activeTag(close1.token) == .close_bracket);
+    try std.testing.expectEqual(@as(u32, 5), close1.span.start.column);
+    try std.testing.expectEqual(@as(u32, 6), close1.span.end.column);
+
+    const open2 = lexer.nextToken();
+    try std.testing.expect(std.meta.activeTag(open2.token) == .open_bracket);
+    try std.testing.expectEqual(@as(u32, 7), open2.span.start.column);
+    try std.testing.expectEqual(@as(u32, 8), open2.span.end.column);
+
+    const x = lexer.nextToken();
+    try std.testing.expectEqualStrings("x", x.token.varid);
+    try std.testing.expectEqual(@as(u32, 8), x.span.start.column);
+    try std.testing.expectEqual(@as(u32, 9), x.span.end.column);
+
+    const close2 = lexer.nextToken();
+    try std.testing.expect(std.meta.activeTag(close2.token) == .close_bracket);
+    try std.testing.expectEqual(@as(u32, 9), close2.span.start.column);
+    try std.testing.expectEqual(@as(u32, 10), close2.span.end.column);
+}
+
+test "lexer spans: escape sequence lookahead restores location" {
+    var lexer = Lexer.init(std.testing.allocator, "s = \"\\195\\169\" t", 1);
+
+    _ = lexer.nextToken(); // s
+    _ = lexer.nextToken(); // =
+    const str = lexer.nextToken();
+    const str_val = switch (str.token) {
+        .lit_string => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    defer std.testing.allocator.free(str_val);
+    try std.testing.expectEqual(@as(u32, 5), str.span.start.column);
+    try std.testing.expectEqual(@as(u32, 15), str.span.end.column);
+
+    const t = lexer.nextToken();
+    try std.testing.expectEqualStrings("t", t.token.varid);
+    try std.testing.expectEqual(@as(u32, 16), t.span.start.column);
+    try std.testing.expectEqual(@as(u32, 17), t.span.end.column);
+}
+
+test "lexer spans: mnemonic escape lookahead restores location" {
+    var lexer = Lexer.init(std.testing.allocator, "s = \"\\NUL\" t", 1);
+
+    _ = lexer.nextToken(); // s
+    _ = lexer.nextToken(); // =
+    const str = lexer.nextToken();
+    const str_val = switch (str.token) {
+        .lit_string => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    defer std.testing.allocator.free(str_val);
+    try std.testing.expectEqualStrings("\x00", str_val);
+    try std.testing.expectEqual(@as(u32, 5), str.span.start.column);
+    try std.testing.expectEqual(@as(u32, 11), str.span.end.column);
+
+    const t = lexer.nextToken();
+    try std.testing.expectEqualStrings("t", t.token.varid);
+    try std.testing.expectEqual(@as(u32, 12), t.span.start.column);
+    try std.testing.expectEqual(@as(u32, 13), t.span.end.column);
+}
+
+test "lexer spans: quasiquote backtrack restores location" {
+    var lexer = Lexer.init(std.testing.allocator, "[qq| a | b |] z", 1);
+
+    const qq = lexer.nextToken();
+    const qq_val = switch (qq.token) {
+        .lit_string => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    defer std.testing.allocator.free(qq_val);
+    try std.testing.expectEqualStrings(" a | b ", qq_val);
+    try std.testing.expectEqual(@as(u32, 1), qq.span.start.column);
+    try std.testing.expectEqual(@as(u32, 14), qq.span.end.column);
+
+    const z = lexer.nextToken();
+    try std.testing.expectEqualStrings("z", z.token.varid);
+    try std.testing.expectEqual(@as(u32, 15), z.span.start.column);
+    try std.testing.expectEqual(@as(u32, 16), z.span.end.column);
 }
