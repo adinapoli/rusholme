@@ -1,7 +1,10 @@
 //! rhc — Rusholme Haskell Compiler CLI.
 //!
 //! Usage:
-//!   rhc parse <file.hs>    Parse a Haskell file and print the AST
+//!   rhc parse [--color <mode>] [--no-color] <file.hs>
+//!                          Parse a Haskell file and print the AST.
+//!                          --color: auto (default), always, never.
+//!                          --no-color: equivalent to `--color never`.
 //!   rhc check <file.hs>    Parse, rename, and typecheck; print inferred types
 //!   rhc core <file.hs>     Parse, typecheck, and desugar; print Core IR
 //!   rhc grin <file.hs>     Full pipeline; print GRIN IR
@@ -50,10 +53,14 @@ const PrettyPrinter = rusholme.frontend.pretty.PrettyPrinter;
 const TerminalRenderer = rusholme.diagnostics.terminal.TerminalRenderer;
 const DiagnosticCollector = rusholme.diagnostics.diagnostic.DiagnosticCollector;
 const FileId = rusholme.FileId;
+const SourcePos = rusholme.diagnostics.span.SourcePos;
+const SourceSpan = rusholme.diagnostics.span.SourceSpan;
 const renamer_mod = rusholme.renamer.renamer;
 const deriving_mod = rusholme.deriving.deriving;
 const infer_mod = rusholme.tc.infer;
 const htype_mod = rusholme.tc.htype;
+const color_mod = rusholme.cli.color;
+const highlight_mod = rusholme.cli.highlight;
 
 pub const VERSION = "0.1.0";
 
@@ -245,17 +252,83 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    // ── Shared params for single-file subcommands ─────────────────────────────
-    //
-    // parse, check, core, grin, ll all accept exactly one <file.hs> argument.
-    const file_params = comptime clap.parseParamsComptime(
-        \\-h, --help  Display this help and exit.
-        \\<str>
-        \\
-    );
-
     switch (subcommand) {
-        .parse, .check, .core, .grin, .ll => {
+        .parse => {
+            const parse_params = comptime clap.parseParamsComptime(
+                \\-h, --help       Display this help and exit.
+                \\    --color <str>  Color output: auto (default), always, never.
+                \\    --no-color     Disable color output (equivalent to --color never).
+                \\<str>
+                \\
+            );
+            var parse_diag = clap.Diagnostic{};
+            var parse_res = clap.parseEx(clap.Help, &parse_params, clap.parsers.default, &it, .{
+                .allocator = arena_alloc,
+                .diagnostic = &parse_diag,
+            }) catch |err| {
+                try parse_diag.reportToFile(io, .stderr(), err);
+                std.process.exit(1);
+            };
+            defer parse_res.deinit();
+
+            if (parse_res.args.help != 0) {
+                var buf: [4096]u8 = undefined;
+                var fw: File.Writer = .init(.stdout(), io, &buf);
+                try clap.help(&fw.interface, clap.Help, &parse_params, .{});
+                try fw.interface.flush();
+                return;
+            }
+
+            const file_path = parse_res.positionals[0] orelse {
+                try writeStderr(io, "rhc parse: missing file argument\n");
+                std.process.exit(1);
+            };
+
+            const has_no_color_flag = parse_res.args.@"no-color" != 0;
+            // `--no-color` is the flag spelling of `--color never`. Reject
+            // combining the two spellings rather than silently picking one.
+            if (parse_res.args.color != null and has_no_color_flag) {
+                try emitCliErrorFmt(
+                    allocator,
+                    io,
+                    "rhc parse: --color and --no-color cannot be used together",
+                    .{},
+                );
+                std.process.exit(1);
+            }
+
+            const color_choice = if (has_no_color_flag)
+                color_mod.ColorChoice.never
+            else if (parse_res.args.color) |color_str|
+                color_mod.parse(color_str) orelse {
+                    try emitCliErrorFmt(
+                        allocator,
+                        io,
+                        "rhc parse: unknown color mode '{s}'\nValid modes: auto, always, never",
+                        .{color_str},
+                    );
+                    std.process.exit(1);
+                }
+            else
+                color_mod.ColorChoice.auto;
+
+            const stdout_is_tty = std.Io.File.stdout().isTty(io) catch false;
+            const no_color = color_mod.noColorRequested(init.environ_map.get("NO_COLOR"));
+            const color_enabled = color_mod.shouldColor(color_choice, stdout_is_tty, no_color);
+
+            return cmdParse(allocator, io, file_path, color_enabled);
+        },
+
+        .check, .core, .grin, .ll => {
+            // Shared params for single-file subcommands that dump compiler
+            // state. Only `parse` accepts `--color`, so other commands don't
+            // silently accept an ignored flag.
+            const file_params = comptime clap.parseParamsComptime(
+                \\-h, --help  Display this help and exit.
+                \\<str>
+                \\
+            );
+
             var file_diag = clap.Diagnostic{};
             var file_res = clap.parseEx(clap.Help, &file_params, clap.parsers.default, &it, .{
                 .allocator = arena_alloc,
@@ -282,12 +355,11 @@ pub fn main(init: std.process.Init) !void {
             };
 
             switch (subcommand) {
-                .parse => return cmdParse(allocator, io, file_path),
                 .check => return cmdCheck(allocator, io, file_path),
-                .core  => return cmdCore(allocator, io, file_path),
-                .grin  => return cmdGrin(allocator, io, file_path),
-                .ll    => return cmdLl(allocator, io, file_path),
-                else   => unreachable,
+                .core => return cmdCore(allocator, io, file_path),
+                .grin => return cmdGrin(allocator, io, file_path),
+                .ll => return cmdLl(allocator, io, file_path),
+                else => unreachable,
             }
         },
 
@@ -451,7 +523,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Parse a Haskell source file and either pretty-print the AST or show errors.
-fn cmdParse(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
+fn cmdParse(allocator: std.mem.Allocator, io: Io, file_path: []const u8, color_enabled: bool) !void {
     // Read the source file.
     const source = readSourceFile(allocator, io, file_path) catch |err| {
         var stderr_buf: [4096]u8 = undefined;
@@ -496,11 +568,18 @@ fn cmdParse(allocator: std.mem.Allocator, io: Io, file_path: []const u8) !void {
         std.process.exit(1);
     }
 
-    // Pretty-print the AST to stdout.
+    // Pretty-print the AST to stdout. Highlighting is an opt-in CLI layer
+    // over the rendered text; plain output stays byte-identical.
     var pp = PrettyPrinter.init(arena_alloc);
     defer pp.deinit();
-    const output = try pp.printModule(module);
-    defer arena_alloc.free(output);
+    const plain_output = try pp.printModule(module);
+    defer arena_alloc.free(plain_output);
+
+    const output = if (color_enabled)
+        try highlight_mod.highlight(arena_alloc, plain_output)
+    else
+        plain_output;
+    defer if (color_enabled) arena_alloc.free(output);
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw: File.Writer = .init(.stdout(), io, &stdout_buf);
@@ -1894,6 +1973,31 @@ fn emitWasm(
             std.process.exit(1);
         },
     }
+}
+
+/// Render a CLI usage error through the structured diagnostic pipeline.
+///
+/// CLI argument errors have no source file, so use a synthetic position and
+/// the source-less renderer shared with multi-file compilation.
+fn emitCliErrorFmt(
+    allocator: std.mem.Allocator,
+    io: Io,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const message = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(message);
+
+    var diags = DiagnosticCollector.init();
+    defer diags.deinit(allocator);
+    const pos = SourcePos.init(0, 1, 1);
+    try diags.emit(allocator, .{
+        .severity = .@"error",
+        .code = .parse_error,
+        .span = SourceSpan.init(pos, pos),
+        .message = message,
+    });
+    try renderMultiFileDiagnostics(allocator, io, &diags);
 }
 
 /// Render diagnostics from a multi-file compilation (no source text available).

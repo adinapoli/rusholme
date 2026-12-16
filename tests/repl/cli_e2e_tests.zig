@@ -94,17 +94,32 @@ fn runRepl(allocator: std.mem.Allocator, input: []const u8) !ReplResult {
 /// Spawn `rhc <args...>` (no interactive stdin) and return collected output
 /// after the process exits. Used for the non-interactive IR-dump subcommands.
 fn runRhc(allocator: std.mem.Allocator, args: []const []const u8) !ReplResult {
-    return runExe(allocator, "zig-out/bin/rhc", args);
+    return runExe(allocator, "zig-out/bin/rhc", args, null);
+}
+
+/// Spawn `rhc <args...>` with an explicit child environment map. Used to
+/// exercise NO_COLOR precedence without mutating the test process env.
+fn runRhcWithEnv(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    environ_map: ?*const process.Environ.Map,
+) !ReplResult {
+    return runExe(allocator, "zig-out/bin/rhc", args, environ_map);
 }
 
 /// Spawn a compiled program with no arguments and collect its output.
 fn runProgram(allocator: std.mem.Allocator, exe: []const u8) !ReplResult {
-    return runExe(allocator, exe, &.{});
+    return runExe(allocator, exe, &.{}, null);
 }
 
 /// Spawn `exe <args...>` with stdin closed and return collected output after
 /// the process exits.
-fn runExe(allocator: std.mem.Allocator, exe: []const u8, args: []const []const u8) !ReplResult {
+fn runExe(
+    allocator: std.mem.Allocator,
+    exe: []const u8,
+    args: []const []const u8,
+    environ_map: ?*const process.Environ.Map,
+) !ReplResult {
     const io = testing.io;
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -114,6 +129,7 @@ fn runExe(allocator: std.mem.Allocator, exe: []const u8, args: []const []const u
 
     var child = try process.spawn(io, .{
         .argv = argv.items,
+        .environ_map = environ_map,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -155,6 +171,28 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
         );
         return error.TestExpectedContains;
     }
+}
+
+/// Strip ANSI CSI escape sequences (`ESC [ ... final-byte`) from `text`.
+fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len) {
+                const b = text[i];
+                i += 1;
+                if (b >= 0x40 and b <= 0x7e) break;
+            }
+        } else {
+            try out.append(allocator, text[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -411,6 +449,150 @@ test "cli e2e: over-saturated application arguments are lazy (#546)" {
     // Blocked on over-saturated application handling in the JIT backend.
     // tracked in: https://github.com/adinapoli/rusholme/issues/546
     return;
+}
+
+// ── `rhc parse` syntax highlighting (#144) ────────────────────────────────
+
+test "cli e2e: rhc parse defaults to plain output on a pipe" {
+    const result = try runRhc(testing.allocator, &.{ "parse", "tests/golden/ghc_005_simple_function.hs" });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expect(std.mem.indexOfScalar(u8, result.stdout, 0x1b) == null);
+    try expectContains(result.stdout, "module Ghc005SimpleFunction where");
+}
+
+test "cli e2e: rhc parse --color always emits ANSI that strips to plain output" {
+    const always = try runRhc(testing.allocator, &.{
+        "parse", "--color", "always", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer always.deinit(testing.allocator);
+    const never = try runRhc(testing.allocator, &.{
+        "parse", "--color", "never", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer never.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, always.term);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, never.term);
+    try expectContains(always.stdout, "\x1b[");
+    try expectContains(always.stdout, "\x1b[1;34mmodule\x1b[0m");
+    try expectContains(always.stdout, "\x1b[1;36mInt\x1b[0m");
+    try expectContains(always.stdout, "\x1b[1;33m\"hello\"\x1b[0m");
+
+    const stripped = try stripAnsi(testing.allocator, always.stdout);
+    defer testing.allocator.free(stripped);
+    try testing.expectEqualStrings(never.stdout, stripped);
+}
+
+test "cli e2e: rhc parse --color never suppresses ANSI on a pipe" {
+    const result = try runRhc(testing.allocator, &.{
+        "parse", "--color", "never", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expect(std.mem.indexOfScalar(u8, result.stdout, 0x1b) == null);
+    try expectContains(result.stdout, "module Ghc005SimpleFunction where");
+}
+
+test "cli e2e: rhc parse --color always highlights list syntax and escaped literals" {
+    const source =
+        "module Highlight where\n\n" ++
+        "f :: [Int] -> [Int]\n" ++
+        "f xs = xs\n\n" ++
+        "xs = [x]\n\n" ++
+        "x = \"\xc3\xa9\"\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "highlight.hs", .data = source });
+    const path = try std.fmt.allocPrint(
+        testing.allocator,
+        ".zig-cache/tmp/{s}/highlight.hs",
+        .{tmp.sub_path},
+    );
+    defer testing.allocator.free(path);
+
+    const always = try runRhc(testing.allocator, &.{ "parse", "--color", "always", path });
+    defer always.deinit(testing.allocator);
+    const never = try runRhc(testing.allocator, &.{ "parse", "--color", "never", path });
+    defer never.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, always.term);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, never.term);
+
+    // List syntax with identifier elements and numeric string escapes must
+    // both stay highlighted instead of falling back to plain output.
+    try expectContains(always.stdout, "[\x1b[1;36mInt\x1b[0m]");
+    try expectContains(always.stdout, "xs \x1b[1;35m=\x1b[0m [x]");
+    try expectContains(always.stdout, "\x1b[1;33m\"\\195\\169\"\x1b[0m");
+
+    const stripped = try stripAnsi(testing.allocator, always.stdout);
+    defer testing.allocator.free(stripped);
+    try testing.expectEqualStrings(never.stdout, stripped);
+}
+
+test "cli e2e: rhc parse --no-color suppresses ANSI on a pipe" {
+    const result = try runRhc(testing.allocator, &.{
+        "parse", "--no-color", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expect(std.mem.indexOfScalar(u8, result.stdout, 0x1b) == null);
+    try expectContains(result.stdout, "module Ghc005SimpleFunction where");
+}
+
+test "cli e2e: rhc parse rejects combining --color and --no-color" {
+    const result = try runRhc(testing.allocator, &.{
+        "parse", "--color", "always", "--no-color", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try expectContains(result.stderr, "--color and --no-color cannot be used together");
+}
+
+test "cli e2e: rhc parse rejects an invalid --color value" {
+    const result = try runRhc(testing.allocator, &.{
+        "parse", "--color", "sometimes", "tests/golden/ghc_005_simple_function.hs",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try expectContains(result.stderr, "unknown color mode");
+    try expectContains(result.stderr, "Valid modes: auto, always, never");
+}
+
+test "cli e2e: rhc parse --color always overrides NO_COLOR=1 and NO_COLOR=" {
+    const args = &.{ "parse", "--color", "always", "tests/golden/ghc_005_simple_function.hs" };
+
+    var no_color_set = process.Environ.Map.init(testing.allocator);
+    defer no_color_set.deinit();
+    try no_color_set.put("NO_COLOR", "1");
+    const with_set = try runRhcWithEnv(testing.allocator, args, &no_color_set);
+    defer with_set.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, with_set.term);
+    try expectContains(with_set.stdout, "\x1b[1;34mmodule\x1b[0m");
+
+    var no_color_empty = process.Environ.Map.init(testing.allocator);
+    defer no_color_empty.deinit();
+    try no_color_empty.put("NO_COLOR", "");
+    const with_empty = try runRhcWithEnv(testing.allocator, args, &no_color_empty);
+    defer with_empty.deinit(testing.allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, with_empty.term);
+    try expectContains(with_empty.stdout, "\x1b[1;34mmodule\x1b[0m");
+}
+
+test "cli e2e: other subcommands reject --color" {
+    const subcommands = [_][]const u8{ "check", "core", "grin", "ll", "build", "repl" };
+    for (subcommands) |subcmd| {
+        const result = try runRhc(testing.allocator, &.{ subcmd, "--color", "always" });
+        defer result.deinit(testing.allocator);
+
+        try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+        try expectContains(result.stderr, "--color");
+    }
 }
 
 // ── IR-dump subcommands load the full boot Prelude (#867) ─────────────────
