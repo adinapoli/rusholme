@@ -85,11 +85,13 @@ pub const PrimOp = enum(u16) {
     /// Type: Int# -> Int#
     abs_Int = 104,
 
-    /// Quotient of two integers (truncates toward zero).
+    /// Quotient of two integers (truncates toward zero). A zero divisor
+    /// raises the runtime error on both the native and interpreter backends.
     /// Type: Int# -> Int# -> Int#
     quot_Int = 105,
 
-    /// Remainder of integer division (truncates toward zero).
+    /// Remainder of integer division (truncates toward zero). A zero divisor
+    /// raises the runtime error on both the native and interpreter backends.
     /// Type: Int# -> Int# -> Int#
     rem_Int = 106,
 
@@ -436,6 +438,8 @@ pub const PrimOp = enum(u16) {
     ///   - `>>`, `>>=`   — monad-bind sequencing (#464)
     ///   - `primPureIO`  — `pure`/`return` at `IO` (#926)
     ///   - `div#`, `mod#`, `quot#`, `rem#` — hash-suffixed integer aliases
+    ///     (they lower through the same zero-checked division path as
+    ///     `quot_Int`/`rem_Int`, #976)
     ///
     /// See `src/backend/grin_to_llvm.zig` `PrimOpMapping.lookup` for the
     /// canonical list. Keep these two locations in sync.  Tracked by #534.

@@ -206,6 +206,11 @@ const PrimOpMapping = struct {
         if (std.mem.eql(u8, name.base, "mul_Int")) return .{ .instruction = .{ .mul = {} } };
         if (std.mem.eql(u8, name.base, "neg_Int")) return .{ .instruction = .{ .neg = {} } };
         if (std.mem.eql(u8, name.base, "abs_Int")) return .{ .instruction = .{ .abs = {} } };
+        // Integer division/remainder: all names route through the same
+        // zero-checked lowering (#976). The hash-suffixed names are
+        // backend-only aliases; for nonzero inputs they remain truncating.
+        // Floor semantics for div/mod are derived in Haskell (#972); lowering
+        // them directly on the backend is tracked in #996.
         if (std.mem.eql(u8, name.base, "quot_Int")) return .{ .instruction = .{ .sdiv = {} } };
         if (std.mem.eql(u8, name.base, "rem_Int")) return .{ .instruction = .{ .srem = {} } };
         if (std.mem.eql(u8, name.base, "div#")) return .{ .instruction = .{ .sdiv = {} } };
@@ -330,6 +335,8 @@ const LLVMInstruction = union(enum) {
     add: void,
     sub: void,
     mul: void,
+    /// Checked signed quotient/remainder (#976): a zero divisor raises the
+    /// runtime error instead of executing LLVM's poison-by-zero `sdiv`/`srem`.
     sdiv: void,
     srem: void,
     /// Unary arithmetic instructions
@@ -491,6 +498,28 @@ fn declareRtsAlloc(module: llvm.Module) llvm.Value {
     var params = [_]llvm.Type{ llvm.i64Type(), llvm.i32Type() };
     const fn_ty = c.LLVMFunctionType(ptrType(), &params, 2, 0);
     return c.LLVMAddFunction(module, name, fn_ty);
+}
+
+/// Declare `rts_error(str: ptr) -> i32` in the module if needed.
+///
+/// `rts_error` writes the message to stderr and terminates the process, so
+/// the declaration carries `cold noreturn nounwind`: it sits off the hot
+/// path, never returns, and does not unwind.
+fn declareRtsError(module: llvm.Module) llvm.Value {
+    const name = "rts_error";
+    if (c.LLVMGetNamedFunction(module, name)) |existing| return existing;
+    var params = [_]llvm.Type{ptrType()};
+    const fn_ty = c.LLVMFunctionType(llvm.i32Type(), &params, 1, 0);
+    const func = c.LLVMAddFunction(module, name, fn_ty);
+    const ctx = c.LLVMGetModuleContext(module);
+    const fn_index: c_uint = @bitCast(@as(c_int, c.LLVMAttributeFunctionIndex));
+    const attr_names = [_][]const u8{ "cold", "noreturn", "nounwind" };
+    for (attr_names) |attr_name| {
+        const kind_id = c.LLVMGetEnumAttributeKindForName(attr_name.ptr, attr_name.len);
+        const attr = c.LLVMCreateEnumAttribute(ctx, kind_id, 0);
+        c.LLVMAddAttributeAtIndex(func, fn_index, attr);
+    }
+    return func;
 }
 
 // ── Performing IO action values (issue #939) ─────────────────────────────
@@ -3063,8 +3092,8 @@ pub const GrinTranslator = struct {
             .add => c.LLVMBuildAdd(self.builder, lhs, rhs, "add"),
             .sub => c.LLVMBuildSub(self.builder, lhs, rhs, "sub"),
             .mul => c.LLVMBuildMul(self.builder, lhs, rhs, "mul"),
-            .sdiv => c.LLVMBuildSDiv(self.builder, lhs, rhs, "sdiv"),
-            .srem => c.LLVMBuildSRem(self.builder, lhs, rhs, "rem"),
+            .sdiv => try self.emitCheckedDivRem(true, lhs, rhs),
+            .srem => try self.emitCheckedDivRem(false, lhs, rhs),
             .eq => c.LLVMBuildICmp(self.builder, @as(c_uint, @bitCast(c.LLVMIntEQ)), lhs, rhs, "eq"),
             .ne => c.LLVMBuildICmp(self.builder, @as(c_uint, @bitCast(c.LLVMIntNE)), lhs, rhs, "ne"),
             .slt => c.LLVMBuildICmp(self.builder, @as(c_uint, @bitCast(c.LLVMIntSLT)), lhs, rhs, "slt"),
@@ -3077,6 +3106,63 @@ pub const GrinTranslator = struct {
         };
         if (isComparisonOp(instr)) return raw_result; // i1 — caller wraps
         return tagInt(self.builder, raw_result);
+    }
+
+    /// Emit a call to `rts_error` with the C string `msg`, then terminate the
+    /// current block with `unreachable`.  The call is cold, non-allocating and
+    /// does not return, so it introduces no GC safepoint (#976).
+    ///
+    /// `rts_error` currently takes a bare C string; a structured runtime
+    /// error channel is tracked in #999.
+    fn emitRtsErrorMsg(self: *GrinTranslator, msg: []const u8) TranslationError!void {
+        const error_fn = declareRtsError(self.module);
+        const msg_ptr = try self.translateStringLitToPtr(msg);
+        var call_args = [_]llvm.Value{msg_ptr};
+        _ = c.LLVMBuildCall2(
+            self.builder,
+            llvm.getFunctionType(error_fn),
+            error_fn,
+            &call_args,
+            1,
+            "",
+        );
+        _ = c.LLVMBuildUnreachable(self.builder);
+    }
+
+    /// Emit signed division or remainder with an explicit zero-divisor guard.
+    /// LLVM LangRef defines `sdiv`/`srem` with divisor 0 as poison, so we test
+    /// the divisor first and branch to a cold block that reports the runtime
+    /// error.  The arithmetic instruction lives in the continuation block; no
+    /// merge/phi is needed because the error path never returns.
+    ///
+    /// The remaining `sdiv`/`srem` poison case — `INT64_MIN / -1` — is not
+    /// reachable here: boxed tagged `Int`s span only 63 bits, so untagging
+    /// cannot yield `INT64_MIN`; raw primop paths are tracked in #813.
+    fn emitCheckedDivRem(
+        self: *GrinTranslator,
+        is_div: bool,
+        lhs: llvm.Value,
+        rhs: llvm.Value,
+    ) TranslationError!llvm.Value {
+        const is_zero = c.LLVMBuildICmp(
+            self.builder,
+            @as(c_uint, @bitCast(c.LLVMIntEQ)),
+            rhs,
+            c.LLVMConstInt(llvm.i64Type(), 0, 0),
+            "div.byzero",
+        );
+        const zero_bb = c.LLVMAppendBasicBlock(self.current_func, "div.zero");
+        const ok_bb = c.LLVMAppendBasicBlock(self.current_func, "div.ok");
+        _ = c.LLVMBuildCondBr(self.builder, is_zero, zero_bb, ok_bb);
+
+        llvm.positionBuilderAtEnd(self.builder, zero_bb);
+        try self.emitRtsErrorMsg("divide by zero");
+
+        llvm.positionBuilderAtEnd(self.builder, ok_bb);
+        return if (is_div)
+            c.LLVMBuildSDiv(self.builder, lhs, rhs, "sdiv")
+        else
+            c.LLVMBuildSRem(self.builder, lhs, rhs, "srem");
     }
 
     /// Check whether a primop instruction is a comparison (returns i1/Bool).
@@ -5227,6 +5313,90 @@ test "Partial application emits __rhc_apply when P-tags exist" {
 
     // __rhc_apply should be emitted since P-tags exist.
     try std.testing.expect(std.mem.indexOf(u8, ir, "__rhc_apply") != null);
+}
+
+test "PrimOpMapping: integer division primops map to checked sdiv/srem (#976)" {
+    const cases = [_]struct { sym: []const u8, expected: LLVMInstruction }{
+        .{ .sym = "quot_Int", .expected = .{ .sdiv = {} } },
+        .{ .sym = "rem_Int", .expected = .{ .srem = {} } },
+        .{ .sym = "div#", .expected = .{ .sdiv = {} } },
+        .{ .sym = "mod#", .expected = .{ .srem = {} } },
+        .{ .sym = "quot#", .expected = .{ .sdiv = {} } },
+        .{ .sym = "rem#", .expected = .{ .srem = {} } },
+    };
+    for (cases) |case| {
+        const result = PrimOpMapping.lookup(.{
+            .base = case.sym,
+            .unique = .{ .value = 7777 },
+        });
+        try std.testing.expect(result != null);
+        try std.testing.expectEqual(case.expected, result.?.instruction);
+    }
+}
+
+test "checked division: zero guard precedes sdiv/srem (#976)" {
+    const alloc = std.testing.allocator;
+
+    const x_name = grin.Name{ .base = "x", .unique = .{ .value = 10 } };
+    const y_name = grin.Name{ .base = "y", .unique = .{ .value = 11 } };
+    const params = [_]grin.Name{ x_name, y_name };
+    const args = [_]grin.Val{ .{ .Var = x_name }, .{ .Var = y_name } };
+
+    var quot_body = grin.Expr{ .App = .{
+        .name = .{ .base = "quot_Int", .unique = .{ .value = 105 } },
+        .args = &args,
+    } };
+    var rem_body = grin.Expr{ .App = .{
+        .name = .{ .base = "rem_Int", .unique = .{ .value = 106 } },
+        .args = &args,
+    } };
+
+    const defs = [_]grin.Def{
+        .{
+            .name = .{ .base = "quot_fn", .unique = .{ .value = 1 } },
+            .params = &params,
+            .body = &quot_body,
+        },
+        .{
+            .name = .{ .base = "rem_fn", .unique = .{ .value = 2 } },
+            .params = &params,
+            .body = &rem_body,
+        },
+    };
+    const program = grin.Program{
+        .defs = &defs,
+        .field_types = .{},
+        .arities = .{},
+    };
+
+    var registry = tag_registry_mod.TagRegistry.init();
+    defer registry.deinit(alloc);
+    var translator = GrinTranslator.init(alloc, &registry);
+    defer translator.deinit();
+
+    const ir_raw = try translator.translateProgram(program);
+    const ir: [:0]u8 = ir_raw.ptr[0..ir_raw.len :0];
+    defer alloc.free(ir);
+
+    const guard_pos = std.mem.indexOf(u8, ir, "icmp eq i64") orelse
+        return error.TestUnexpectedResult;
+    const error_pos = std.mem.indexOf(u8, ir, "@rts_error") orelse
+        return error.TestUnexpectedResult;
+    const sdiv_pos = std.mem.indexOf(u8, ir, "sdiv i64") orelse
+        return error.TestUnexpectedResult;
+    const srem_pos = std.mem.indexOf(u8, ir, "srem i64") orelse
+        return error.TestUnexpectedResult;
+
+    try std.testing.expect(std.mem.indexOf(u8, ir, "br i1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "divide by zero") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "unreachable") != null);
+    // `rts_error` is declared with cold/noreturn/nounwind attributes.
+    try std.testing.expect(std.mem.indexOf(u8, ir, "cold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "noreturn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "nounwind") != null);
+    try std.testing.expect(guard_pos < error_pos);
+    try std.testing.expect(error_pos < sdiv_pos);
+    try std.testing.expect(guard_pos < srem_pos);
 }
 
 test "native main performs a thunk-valued tail action (#943)" {

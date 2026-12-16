@@ -284,6 +284,12 @@ test "remInt: basic" {
     try testing.expectEqual(@as(i64, 1), result.Int);
 }
 
+test "remInt: division by zero (#976)" {
+    const args = [_]Value{ Value.fromInt(10), Value.fromInt(0) };
+    const result = remInt(&args);
+    try testing.expectError(EvalError.DivisionByZero, result);
+}
+
 test "addDouble: basic" {
     const args = [_]Value{ .{ .Double = 3.5 }, .{ .Double = 4.5 } };
     const result = try addDouble(&args);
