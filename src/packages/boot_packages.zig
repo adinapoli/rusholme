@@ -11,6 +11,13 @@
 //! References:
 //! - `docs/decisions/0008-rhc-internal-package-ecosystem.md`
 //! - GitHub issue: https://github.com/adinapoli/rusholme/issues/837
+//! - Follow-ups:
+//!   - REPL cached boot loading / `ModIface` import serialization:
+//!     https://github.com/adinapoli/rusholme/issues/1044
+//!   - version negotiation, duplicate-module policy, prefix-aware tests:
+//!     https://github.com/adinapoli/rusholme/issues/1045
+//!   - cache-only linking (boot source-prepend removal):
+//!     https://github.com/adinapoli/rusholme/issues/840
 
 const std = @import("std");
 

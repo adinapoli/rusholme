@@ -1106,7 +1106,8 @@ fn cmdBuild(
     // artifacts: the LLVM tag registry and `__rhc_force` module are built from
     // the *fresh* per-module GRIN, and cached modules contribute none, so a
     // cache-only force module would be incomplete and fail to link (full
-    // cache-only codegen is tracked separately).
+    // cache-only codegen is tracked in:
+    // https://github.com/adinapoli/rusholme/issues/840).
     const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir == null);
 
     var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, effective_pkg_dbs.items);

@@ -1310,6 +1310,8 @@ fn findRhiInDb(
 ///
 /// In package layout only descriptor-bearing package directories are walked,
 /// so stale root-level flat `.rhi` files cannot be preloaded.
+/// Eager preloading of every interface is replaced by demand-driven
+/// `ModIface` imports in https://github.com/adinapoli/rusholme/issues/1044.
 fn preloadPackageDb(
     alloc: std.mem.Allocator,
     io: std.Io,
