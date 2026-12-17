@@ -14,6 +14,7 @@ pub const diagnostics = struct {
 pub const cli = struct {
     pub const color = @import("cli/color.zig");
     pub const highlight = @import("cli/highlight.zig");
+    pub const ghc_compat = @import("cli/ghc_compat.zig");
 };
 
 // Frontend
