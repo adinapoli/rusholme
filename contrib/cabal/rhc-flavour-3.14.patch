@@ -1,0 +1,577 @@
+diff --git a/Cabal-syntax/src/Distribution/Compiler.hs b/Cabal-syntax/src/Distribution/Compiler.hs
+index d715efb..3b76b63 100644
+--- a/Cabal-syntax/src/Distribution/Compiler.hs
++++ b/Cabal-syntax/src/Distribution/Compiler.hs
+@@ -66,6 +66,8 @@ import qualified Text.PrettyPrint as Disp
+ data CompilerFlavor
+   = GHC
+   | GHCJS
++  | -- | RHC (Rusholme Haskell compiler)
++    RHC
+   | NHC
+   | YHC
+   | Hugs
+@@ -86,7 +88,7 @@ instance NFData CompilerFlavor where rnf = genericRnf
+ 
+ knownCompilerFlavors :: [CompilerFlavor]
+ knownCompilerFlavors =
+-  [GHC, GHCJS, NHC, YHC, Hugs, HBC, Helium, JHC, LHC, UHC, Eta, MHS]
++  [GHC, GHCJS, RHC, NHC, YHC, Hugs, HBC, Helium, JHC, LHC, UHC, Eta, MHS]
+ 
+ instance Pretty CompilerFlavor where
+   pretty (OtherCompiler name) = Disp.text name
+diff --git a/Cabal/Cabal.cabal b/Cabal/Cabal.cabal
+index 5354284..df53214 100644
+--- a/Cabal/Cabal.cabal
++++ b/Cabal/Cabal.cabal
+@@ -141,6 +141,7 @@ library
+     Distribution.Simple.Program.Strip
+     Distribution.Simple.Program.Types
+     Distribution.Simple.Register
++    Distribution.Simple.RHC
+     Distribution.Simple.Setup
+     Distribution.Simple.ShowBuildInfo
+     Distribution.Simple.SrcDist
+diff --git a/Cabal/src/Distribution/Simple/Build.hs b/Cabal/src/Distribution/Simple/Build.hs
+index e153c25..3854d8f 100644
+--- a/Cabal/src/Distribution/Simple/Build.hs
++++ b/Cabal/src/Distribution/Simple/Build.hs
+@@ -75,6 +75,7 @@ import qualified Distribution.Simple.GHC as GHC
+ import qualified Distribution.Simple.GHCJS as GHCJS
+ import qualified Distribution.Simple.HaskellSuite as HaskellSuite
+ import qualified Distribution.Simple.PackageIndex as Index
++import qualified Distribution.Simple.RHC as RHC
+ import qualified Distribution.Simple.UHC as UHC
+ 
+ import Distribution.Simple.Build.Macros (generateCabalMacrosHeader)
+@@ -315,6 +316,7 @@ dumpBuildInfo verbosity distPref dumpBuildInfoFlag pkg_descr lbi flags = do
+     flavorToProgram :: CompilerFlavor -> Maybe Program
+     flavorToProgram GHC = Just ghcProgram
+     flavorToProgram GHCJS = Just ghcjsProgram
++    flavorToProgram RHC = Just RHC.rhcProgram
+     flavorToProgram UHC = Just uhcProgram
+     flavorToProgram JHC = Just jhcProgram
+     flavorToProgram HaskellSuite{} = Just haskellSuiteProgram
+@@ -973,6 +975,10 @@ buildLib flags numJobs pkg_descr lbi lib clbi =
+    in case compilerFlavor (compiler lbi) of
+         GHC -> GHC.buildLib flags numJobs pkg_descr lbi lib clbi
+         GHCJS -> GHCJS.buildLib verbosity numJobs pkg_descr lbi lib clbi
++        RHC ->
++          -- RHC library builds and package registration are tracked as
++          -- follow-ups (see docs/decisions/658-cabal-compatibility.md).
++          dieWithException verbosity BuildingNotSupportedWithCompiler
+         UHC -> UHC.buildLib verbosity pkg_descr lbi lib clbi
+         HaskellSuite{} -> HaskellSuite.buildLib verbosity pkg_descr lbi lib clbi
+         _ -> dieWithException verbosity BuildingNotSupportedWithCompiler
+@@ -1006,6 +1012,9 @@ buildExe verbosity numJobs pkg_descr lbi exe clbi =
+   case compilerFlavor (compiler lbi) of
+     GHC -> GHC.buildExe verbosity numJobs pkg_descr lbi exe clbi
+     GHCJS -> GHCJS.buildExe verbosity numJobs pkg_descr lbi exe clbi
++    -- RHC registers its executable in the ghcProgram slot during
++    -- configuration, so the shared GHC executable builder drives it.
++    RHC -> GHC.buildExe verbosity numJobs pkg_descr lbi exe clbi
+     UHC -> UHC.buildExe verbosity pkg_descr lbi exe clbi
+     _ -> dieWithException verbosity BuildingNotSupportedWithCompiler
+ 
+diff --git a/Cabal/src/Distribution/Simple/Compiler.hs b/Cabal/src/Distribution/Simple/Compiler.hs
+index 52395a5..d004d6d 100644
+--- a/Cabal/src/Distribution/Simple/Compiler.hs
++++ b/Cabal/src/Distribution/Simple/Compiler.hs
+@@ -534,6 +534,7 @@ ghcSupported key comp =
+   case compilerFlavor comp of
+     GHC -> checkProp
+     GHCJS -> checkProp
++    RHC -> checkProp
+     _ -> False
+   where
+     checkProp =
+diff --git a/Cabal/src/Distribution/Simple/Configure.hs b/Cabal/src/Distribution/Simple/Configure.hs
+index 033f3c9..7ea0614 100644
+--- a/Cabal/src/Distribution/Simple/Configure.hs
++++ b/Cabal/src/Distribution/Simple/Configure.hs
+@@ -118,6 +118,7 @@ import Distribution.Version
+ import qualified Distribution.Simple.GHC as GHC
+ import qualified Distribution.Simple.GHCJS as GHCJS
+ import qualified Distribution.Simple.HaskellSuite as HaskellSuite
++import qualified Distribution.Simple.RHC as RHC
+ import qualified Distribution.Simple.UHC as UHC
+ 
+ import Control.Exception
+@@ -2051,6 +2052,7 @@ getInstalledPackages verbosity comp mbWorkDir packageDBs progdb = do
+   case compilerFlavor comp of
+     GHC -> GHC.getInstalledPackages verbosity comp mbWorkDir packageDBs' progdb
+     GHCJS -> GHCJS.getInstalledPackages verbosity mbWorkDir packageDBs' progdb
++    RHC -> RHC.getInstalledPackages verbosity comp mbWorkDir packageDBs' progdb
+     UHC -> UHC.getInstalledPackages verbosity comp mbWorkDir packageDBs' progdb
+     HaskellSuite{} ->
+       HaskellSuite.getInstalledPackages verbosity packageDBs' progdb
+@@ -2088,6 +2090,7 @@ getPackageDBContents verbosity comp mbWorkDir packageDB progdb = do
+   case compilerFlavor comp of
+     GHC -> GHC.getPackageDBContents verbosity mbWorkDir packageDB progdb
+     GHCJS -> GHCJS.getPackageDBContents verbosity mbWorkDir packageDB progdb
++    RHC -> RHC.getPackageDBContents verbosity mbWorkDir packageDB progdb
+     -- For other compilers, try to fall back on 'getInstalledPackages'.
+     _ -> getInstalledPackages verbosity comp mbWorkDir [packageDB] progdb
+ 
+@@ -2110,6 +2113,13 @@ getInstalledPackagesMonitorFiles verbosity comp mbWorkDir packageDBs progdb plat
+         platform
+         progdb
+         packageDBs
++    RHC ->
++      RHC.getInstalledPackagesMonitorFiles
++        verbosity
++        mbWorkDir
++        platform
++        progdb
++        packageDBs
+     other -> do
+       warn verbosity $
+         "don't know how to find change monitoring files for "
+@@ -2483,6 +2493,7 @@ configCompilerEx (Just hcFlavor) hcPath hcPkg progdb verbosity = do
+   (comp, maybePlatform, programDb) <- case hcFlavor of
+     GHC -> GHC.configure verbosity hcPath hcPkg progdb
+     GHCJS -> GHCJS.configure verbosity hcPath hcPkg progdb
++    RHC -> RHC.configure verbosity hcPath hcPkg progdb
+     UHC -> UHC.configure verbosity hcPath hcPkg progdb
+     HaskellSuite{} -> HaskellSuite.configure verbosity hcPath hcPkg progdb
+     _ -> dieWithException verbosity UnknownCompilerException
+diff --git a/Cabal/src/Distribution/Simple/GHC/ImplInfo.hs b/Cabal/src/Distribution/Simple/GHC/ImplInfo.hs
+index f575697..aa06289 100644
+--- a/Cabal/src/Distribution/Simple/GHC/ImplInfo.hs
++++ b/Cabal/src/Distribution/Simple/GHC/ImplInfo.hs
+@@ -14,6 +14,7 @@ module Distribution.Simple.GHC.ImplInfo
+   , getImplInfo
+   , ghcVersionImplInfo
+   , ghcjsVersionImplInfo
++  , rhcImplInfo
+   ) where
+ 
+ import Distribution.Compat.Prelude
+@@ -77,10 +78,11 @@ getImplInfo comp =
+           ( "Distribution.Simple.GHC.Props.getImplProps: "
+               ++ "could not find GHC version for GHCJS compiler"
+           )
++    RHC -> rhcImplInfo
+     x ->
+       error
+         ( "Distribution.Simple.GHC.Props.getImplProps only works"
+-            ++ "for GHC-like compilers (GHC, GHCJS)"
++            ++ "for GHC-like compilers (GHC, GHCJS, RHC)"
+             ++ ", but found "
+             ++ show x
+         )
+@@ -133,3 +135,30 @@ ghcjsVersionImplInfo _ghcjsver ghcver =
+     }
+   where
+     ghcv = versionNumbers ghcver
++
++-- | Constant implementation information for RHC.
++--
++-- RHC is not a GHC compatibility shim and its capabilities do not depend on
++-- its version number; see docs/decisions/658-cabal-compatibility.md in the
++-- Rusholme repository. @reportsNoExt = False@ because @--supported-languages@
++-- emits one line per 'LanguageExtension' without paired @No*@ complements, so
++-- Cabal must synthesise both polarities.
++rhcImplInfo :: GhcImplInfo
++rhcImplInfo =
++  GhcImplInfo
++    { supportsHaskell2010 = True
++    , supportsGHC2021 = False
++    , supportsGHC2024 = False
++    , reportsNoExt = False
++    , alwaysNondecIndent = False
++    , flagGhciScript = False
++    , flagProfAuto = False
++    , flagProfLate = False
++    , flagPackageConf = False
++    , flagDebugInfo = False
++    , flagHie = False
++    , supportsDebugLevels = False
++    , supportsPkgEnvFiles = False
++    , flagWarnMissingHomeModules = True
++    , unitIdForExes = True
++    }
+diff --git a/Cabal/src/Distribution/Simple/Program.hs b/Cabal/src/Distribution/Simple/Program.hs
+index e81501d..2833b87 100644
+--- a/Cabal/src/Distribution/Simple/Program.hs
++++ b/Cabal/src/Distribution/Simple/Program.hs
+@@ -111,6 +111,8 @@ module Distribution.Simple.Program
+   , ghcPkgProgram
+   , ghcjsProgram
+   , ghcjsPkgProgram
++  , rhcProgram
++  , rhcPkgProgram
+   , hmakeProgram
+   , jhcProgram
+   , uhcProgram
+diff --git a/Cabal/src/Distribution/Simple/Program/Builtin.hs b/Cabal/src/Distribution/Simple/Program/Builtin.hs
+index 6550111..ee06725 100644
+--- a/Cabal/src/Distribution/Simple/Program/Builtin.hs
++++ b/Cabal/src/Distribution/Simple/Program/Builtin.hs
+@@ -20,6 +20,8 @@ module Distribution.Simple.Program.Builtin
+   , runghcProgram
+   , ghcjsProgram
+   , ghcjsPkgProgram
++  , rhcProgram
++  , rhcPkgProgram
+   , hmakeProgram
+   , jhcProgram
+   , haskellSuiteProgram
+@@ -74,6 +76,8 @@ builtinPrograms =
+   , ghcPkgProgram
+   , ghcjsProgram
+   , ghcjsPkgProgram
++  , rhcProgram
++  , rhcPkgProgram
+   , haskellSuiteProgram
+   , haskellSuitePkgProgram
+   , hmakeProgram
+@@ -181,6 +185,39 @@ hmakeProgram =
+           _ -> ""
+     }
+ 
++-- | The @rhc@ compiler executable.
++--
++-- RHC reports its version on stdout via @--numeric-version@ and always
++-- accepts @-package-env=-@ (#1029), so default all invocations to ignore any
++-- GHC package environment file.
++rhcProgram :: Program
++rhcProgram =
++  (simpleProgram "rhc")
++    { programFindVersion = findProgramVersion "--numeric-version" id
++    , programPostConf = \_ rhcProg ->
++        return
++          rhcProg
++            { programDefaultArgs = "-package-env=-" : programDefaultArgs rhcProg
++            }
++    }
++
++-- | The @rhc pkg@ package tool.
++--
++-- The distinct program name (@rhc-pkg@) gives it its own 'ProgramDb' entry;
++-- 'Distribution.Simple.RHC.compilerProgramDb' points 'programFindLocation'
++-- at the configured @rhc@ executable and the post-conf hook adds the @pkg@
++-- subcommand. GHC-compatible package-DB protocol work is tracked in #1038.
++rhcPkgProgram :: Program
++rhcPkgProgram =
++  (simpleProgram "rhc-pkg")
++    { programFindVersion = findProgramVersion "--numeric-version" id
++    , programPostConf = \_ rhcPkgProg ->
++        return
++          rhcPkgProg
++            { programDefaultArgs = "pkg" : programDefaultArgs rhcPkgProg
++            }
++    }
++
+ jhcProgram :: Program
+ jhcProgram =
+   (simpleProgram "jhc")
+diff --git a/Cabal/src/Distribution/Simple/Program/GHC.hs b/Cabal/src/Distribution/Simple/Program/GHC.hs
+index 86320cc..4b157a7 100644
+--- a/Cabal/src/Distribution/Simple/Program/GHC.hs
++++ b/Cabal/src/Distribution/Simple/Program/GHC.hs
+@@ -675,10 +675,10 @@ ghcInvocation verbosity ghcProg comp platform mbWorkDir opts = do
+ 
+ renderGhcOptions :: Compiler -> Platform -> GhcOptions -> [String]
+ renderGhcOptions comp _platform@(Platform _arch os) opts
+-  | compilerFlavor comp `notElem` [GHC, GHCJS] =
++  | compilerFlavor comp `notElem` [GHC, GHCJS, RHC] =
+       error $
+         "Distribution.Simple.Program.GHC.renderGhcOptions: "
+-          ++ "compiler flavor must be 'GHC' or 'GHCJS'!"
++          ++ "compiler flavor must be 'GHC', 'GHCJS' or 'RHC'!"
+   | otherwise =
+       concat
+         [ case flagToMaybe (ghcOptMode opts) of
+diff --git a/Cabal/src/Distribution/Simple/RHC.hs b/Cabal/src/Distribution/Simple/RHC.hs
+new file mode 100644
+index 0000000..178b1a2
+--- /dev/null
++++ b/Cabal/src/Distribution/Simple/RHC.hs
+@@ -0,0 +1,286 @@
++{-# LANGUAGE ScopedTypeVariables #-}
++
++-----------------------------------------------------------------------------
++
++-- |
++-- Module      :  Distribution.Simple.RHC
++--
++-- Maintainer  :  cabal-devel@haskell.org
++-- Portability :  portable
++--
++-- Cabal support for the RHC (Rusholme) compiler flavour.
++--
++-- RHC implements the GHC command-line contract closely enough to reuse the
++-- GHC query and build plumbing (see docs/decisions/658-cabal-compatibility.md
++-- in the Rusholme repository). This module provides the RHC-specific
++-- configuration, constant implementation info and package database entry
++-- points. Library builds and package registration are tracked as follow-ups
++-- (see the Rusholme repository issues #1038, #1039, #1040 and #1041).
++module Distribution.Simple.RHC
++  ( rhcProgram
++  , rhcPkgProgram
++  , rhcImplInfo
++  , configure
++  , configureCompiler
++  , compilerProgramDb
++  , getInstalledPackages
++  , getPackageDBContents
++  , getInstalledPackagesMonitorFiles
++  ) where
++
++import Distribution.Compat.Prelude
++import Prelude ()
++
++import qualified Data.Map as Map
++import Data.List (stripPrefix)
++import Distribution.InstalledPackageInfo (InstalledPackageInfo)
++import Distribution.Pretty (prettyShow)
++import Distribution.Simple.Compiler
++import Distribution.Simple.GHC.ImplInfo
++import qualified Distribution.Simple.GHC.Internal as Internal
++import Distribution.Simple.PackageIndex (InstalledPackageIndex)
++import qualified Distribution.Simple.PackageIndex as PackageIndex
++import Distribution.Simple.Program
++import Distribution.Simple.Program.Builtin (rhcPkgProgram, rhcProgram)
++import qualified Distribution.Simple.Program.Db as ProgramDb
++import qualified Distribution.Simple.Program.HcPkg as HcPkg
++import Distribution.Simple.Utils
++import Distribution.System (Platform)
++import Distribution.Utils.Path
++import Distribution.Verbosity
++import Distribution.Version
++import Language.Haskell.Extension (Language (Haskell2010))
++import System.FilePath (isRelative)
++
++-- | Specialise 'rhcPkgProgram' to the configured @rhc@ executable.
++--
++-- RHC has no separate @rhc-pkg@ executable: the package tool is the @pkg@
++-- subcommand of @rhc@. Locate it at the configured compiler path unless
++-- the user supplied @--with-hc-pkg@ or @--with-rhc-pkg@, which the
++-- 'ProgramDb' applies before this finder runs.
++rhcPkgProgramFor :: ConfiguredProgram -> Program
++rhcPkgProgramFor rhcProg =
++  rhcPkgProgram
++    { programFindLocation = \_verbosity _searchpath ->
++        return (Just (programPath rhcProg, []))
++    }
++
++-- | Configure RHC and its auxiliary programs.
++configure
++  :: Verbosity
++  -> Maybe FilePath
++  -- ^ user-specified @rhc@ path (optional)
++  -> Maybe FilePath
++  -- ^ user-specified @rhc-pkg@ path (optional)
++  -> ProgramDb
++  -> IO (Compiler, Maybe Platform, ProgramDb)
++configure verbosity hcPath hcPkgPath conf0 = do
++  (comp, compPlatform, progdb1) <- configureCompiler verbosity hcPath conf0
++  compProgDb <- compilerProgramDb verbosity comp progdb1 hcPkgPath
++  return (comp, compPlatform, compProgDb)
++
++-- | Configure RHC by probing its query surface.
++configureCompiler
++  :: Verbosity
++  -> Maybe FilePath
++  -- ^ user-specified @rhc@ path (optional)
++  -> ProgramDb
++  -> IO (Compiler, Maybe Platform, ProgramDb)
++configureCompiler verbosity hcPath conf0 = do
++  let conf1 = addKnownProgram rhcProgram conf0
++  (rhcProg, rhcVersion, progdb1) <-
++    requireProgramVersion
++      verbosity
++      rhcProgram
++      anyVersion
++      (userMaybeSpecifyPath "rhc" hcPath conf1)
++
++  extensions0 <- Internal.getExtensions verbosity rhcImplInfo rhcProg
++  rhcInfo <- Internal.getGhcInfo verbosity rhcImplInfo rhcProg
++
++  let rhcInfoMap = Map.fromList rhcInfo
++      compilerId :: CompilerId
++      compilerId = CompilerId RHC rhcVersion
++
++      -- Derive the AbiTag from "Project Unit Id" the same way GHC does.
++      compilerAbiTag :: AbiTag
++      compilerAbiTag =
++        maybe
++          NoAbiTag
++          AbiTag
++          ( Map.lookup "Project Unit Id" rhcInfoMap
++              >>= stripPrefix (prettyShow compilerId <> "-")
++          )
++
++      comp =
++        Compiler
++          { compilerId
++          , compilerAbiTag
++          , compilerCompat = []
++          , compilerLanguages = [(Haskell2010, "-XHaskell2010")]
++          , compilerExtensions = extensions0
++          , compilerProperties = rhcInfoMap
++          }
++      compPlatform = Internal.targetPlatform rhcInfo
++  return (comp, compPlatform, progdb1)
++
++-- | Configure auxiliary programs for RHC, including the @rhc pkg@ tool.
++compilerProgramDb
++  :: Verbosity
++  -> Compiler
++  -> ProgramDb
++  -> Maybe FilePath
++  -- ^ user-specified @rhc-pkg@ path (optional)
++  -> IO ProgramDb
++compilerProgramDb verbosity comp progdb1 hcPkgPath = do
++  let rhcProg = fromMaybe (error "RHC.compilerProgramDb: no rhc program") $ lookupProgram rhcProgram progdb1
++      rhcPkgProgDef = rhcPkgProgramFor rhcProg
++      progdbKnown = addKnownProgram rhcPkgProgDef progdb1
++
++  (_rhcPkgProg, _rhcPkgVersion, progdb2) <-
++    requireProgramVersion
++      verbosity
++      rhcPkgProgDef
++      anyVersion
++      (userMaybeSpecifyPath "rhc-pkg" hcPkgPath progdbKnown)
++
++  -- GHC.buildExe looks up 'ghcProgram' in the ProgramDb. Register the
++  -- configured RHC executable in that slot so executable builds reuse the
++  -- shared GHC build plumbing without duplicating it.
++  let progdb3 =
++        ProgramDb.updateConfiguredProgs
++          (Map.insert (programName ghcProgram) rhcProg)
++          progdb2
++  return $
++    Internal.configureToolchain
++      rhcImplInfo
++      rhcProg
++      (compilerProperties comp)
++      progdb3
++
++-- | Given a package DB stack, return all installed packages.
++getInstalledPackages
++  :: Verbosity
++  -> Compiler
++  -> Maybe (SymbolicPath CWD (Dir from))
++  -> PackageDBStackX (SymbolicPath from (Dir PkgDB))
++  -> ProgramDb
++  -> IO InstalledPackageIndex
++getInstalledPackages verbosity _comp mbWorkDir packagedbs progdb = do
++  pkgss <- getInstalledPackages' verbosity mbWorkDir packagedbs progdb
++  toPackageIndex verbosity pkgss progdb
++
++-- | Given a single package DB, return all installed packages.
++getPackageDBContents
++  :: Verbosity
++  -> Maybe (SymbolicPath CWD (Dir from))
++  -> PackageDBX (SymbolicPath from (Dir PkgDB))
++  -> ProgramDb
++  -> IO InstalledPackageIndex
++getPackageDBContents verbosity mbWorkDir packagedb progdb = do
++  pkgss <- getInstalledPackages' verbosity mbWorkDir [packagedb] progdb
++  toPackageIndex verbosity pkgss progdb
++
++getInstalledPackages'
++  :: Verbosity
++  -> Maybe (SymbolicPath CWD (Dir from))
++  -> [PackageDBX (SymbolicPath from (Dir PkgDB))]
++  -> ProgramDb
++  -> IO [(PackageDBX (SymbolicPath from (Dir PkgDB)), [InstalledPackageInfo])]
++getInstalledPackages' verbosity mbWorkDir packagedbs progdb =
++  sequenceA
++    [ do
++        pkgs <- HcPkg.dump (rhcHcPkgInfo progdb) verbosity mbWorkDir packagedb
++        return (packagedb, pkgs)
++    | packagedb <- packagedbs
++    , not (isUserPackageDB packagedb)
++    ]
++  where
++    -- RHC has no implicit user package database yet; skip it rather than
++    -- asking the package tool for a database RHC does not have.
++    isUserPackageDB UserPackageDB = True
++    isUserPackageDB _ = False
++
++-- | Return files or directories to monitor for changes to installed packages.
++--
++-- Unlike GHC, RHC does not synthesise a @~/.ghc/...@ user package database
++-- path: 'UserPackageDB' has no monitor file because RHC has no implicit user
++-- database (see docs/decisions/658-cabal-compatibility.md). Package-tool
++-- protocol support is tracked in the Rusholme repository issue #1038.
++getInstalledPackagesMonitorFiles
++  :: forall from
++   . Verbosity
++  -> Maybe (SymbolicPath CWD (Dir from))
++  -> Platform
++  -> ProgramDb
++  -> [PackageDBS from]
++  -> IO [FilePath]
++getInstalledPackagesMonitorFiles verbosity mbWorkDir _platform progdb packageDBs =
++  catMaybes <$> traverse getPackageDBPath packageDBs
++  where
++    getPackageDBPath :: PackageDBS from -> IO (Maybe FilePath)
++    getPackageDBPath GlobalPackageDB =
++      Just <$> (selectMonitorFile =<< getGlobalPackageDB verbosity rhcProg)
++    getPackageDBPath UserPackageDB = return Nothing
++    getPackageDBPath (SpecificPackageDB path) =
++      Just <$> selectMonitorFile (interpretSymbolicPath mbWorkDir path)
++
++    -- GHC has old style file dbs and new style directory dbs. For directory
++    -- dbs, only the cache file needs monitoring.
++    selectMonitorFile path0 = do
++      let path =
++            if isRelative path0
++              then interpretSymbolicPath mbWorkDir (makeRelativePathEx path0)
++              else path0
++      isFileStyle <- doesFileExist path
++      if isFileStyle
++        then return path
++        else return (path </> "package.cache")
++
++    rhcProg = fromMaybe (error "RHC.getInstalledPackagesMonitorFiles: no rhc program") $ lookupProgram rhcProgram progdb
++
++-- | Package-tool capabilities for @rhc pkg@.
++--
++-- NOTE: the GHC-compatible @dump@/@init@/@update@ protocol is a tracked
++-- follow-up (see the Rusholme repository issue #1038); until it lands these
++-- queries cannot read a populated RHC store end-to-end.
++rhcHcPkgInfo :: ProgramDb -> HcPkg.HcPkgInfo
++rhcHcPkgInfo progdb =
++  HcPkg.HcPkgInfo
++    { HcPkg.hcPkgProgram = rhcPkgProg
++    , HcPkg.noPkgDbStack = False
++    , HcPkg.noVerboseFlag = False
++    , HcPkg.flagPackageConf = False
++    , HcPkg.supportsDirDbs = True
++    , HcPkg.requiresDirDbs = True
++    , HcPkg.nativeMultiInstance = True
++    , HcPkg.recacheMultiInstance = True
++    , HcPkg.suppressFilesCheck = True
++    }
++  where
++    rhcPkgProg = fromMaybe (error "RHC.hcPkgInfo: no rhc-pkg program") $ lookupProgram rhcPkgProgram progdb
++
++toPackageIndex
++  :: Verbosity
++  -> [(PackageDBX a, [InstalledPackageInfo])]
++  -> ProgramDb
++  -> IO InstalledPackageIndex
++toPackageIndex verbosity pkgss progdb = do
++  topDir <- getLibDir' verbosity rhcProg
++  let indices =
++        [ PackageIndex.fromList (map (Internal.substTopDir topDir) pkgs)
++        | (_, pkgs) <- pkgss
++        ]
++  return $! mconcat indices
++  where
++    rhcProg = fromMaybe (error "RHC.toPackageIndex: no rhc program") $ lookupProgram rhcProgram progdb
++
++getLibDir' :: Verbosity -> ConfiguredProgram -> IO FilePath
++getLibDir' verbosity rhcProg =
++  dropWhileEndLE isSpace
++    `fmap` getProgramOutput verbosity rhcProg ["--print-libdir"]
++
++getGlobalPackageDB :: Verbosity -> ConfiguredProgram -> IO FilePath
++getGlobalPackageDB verbosity rhcProg =
++  dropWhileEndLE isSpace
++    `fmap` getProgramOutput verbosity rhcProg ["--print-global-package-db"]
