@@ -54,6 +54,7 @@ const main_parsers = .{
 };
 
 const rusholme = @import("rusholme");
+const boot_packages = rusholme.packages.boot_packages;
 const Lexer = rusholme.frontend.lexer.Lexer;
 const LayoutProcessor = rusholme.frontend.layout.LayoutProcessor;
 const Parser = rusholme.frontend.parser.Parser;
@@ -988,10 +989,39 @@ fn assembleSourceModules(
     const compile_env_mod = rusholme.modules.compile_env;
     var source_modules: std.ArrayListUnmanaged(compile_env_mod.SourceModule) = .empty;
 
+    // Read the user's files first so boot-module shadowing is decided by the
+    // *declared* module name (with path inference only as a fallback),
+    // matching the `module_name` that `compileProgram` will actually see.
+    // Path-derived names would miss an absolute-path shadow such as
+    // `/tmp/.../Prelude.hs` declaring `module Prelude`.
+    const UserSource = struct {
+        path: []const u8,
+        source: []const u8,
+        module_name: []const u8,
+    };
+    var user_sources: std.ArrayListUnmanaged(UserSource) = .empty;
     var user_module_names: std.StringHashMapUnmanaged(void) = .empty;
     for (file_paths) |fp| {
-        const mod_name = try rusholme.modules.module_graph.inferModuleName(arena_alloc, fp);
+        const source = readSourceFile(arena_alloc, io, fp) catch |err| {
+            var stderr_buf: [4096]u8 = undefined;
+            var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
+            const stderr = &stderr_fw.interface;
+            switch (err) {
+                error.FileNotFound => stderr.print("rhc: file not found: {s}\n", .{fp}) catch {},
+                error.AccessDenied => stderr.print("rhc: permission denied: {s}\n", .{fp}) catch {},
+                else => stderr.print("rhc: cannot read file '{s}': {}\n", .{ fp, err }) catch {},
+            }
+            stderr.flush() catch {};
+            std.process.exit(1);
+        };
+        const mod_name = extractSourceModuleName(source) orelse
+            try rusholme.modules.module_graph.inferModuleName(arena_alloc, fp);
         try user_module_names.put(arena_alloc, mod_name, {});
+        try user_sources.append(arena_alloc, .{
+            .path = fp,
+            .source = source,
+            .module_name = mod_name,
+        });
     }
 
     // Start at 1: FileId 0 is the sentinel carried by `SourcePos.invalid()`,
@@ -1023,26 +1053,12 @@ fn assembleSourceModules(
         }
     }
 
-    for (file_paths) |fp| {
-        const source = readSourceFile(arena_alloc, io, fp) catch |err| {
-            var stderr_buf: [4096]u8 = undefined;
-            var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
-            const stderr = &stderr_fw.interface;
-            switch (err) {
-                error.FileNotFound => stderr.print("rhc: file not found: {s}\n", .{fp}) catch {},
-                error.AccessDenied => stderr.print("rhc: permission denied: {s}\n", .{fp}) catch {},
-                else => stderr.print("rhc: cannot read file '{s}': {}\n", .{ fp, err }) catch {},
-            }
-            stderr.flush() catch {};
-            std.process.exit(1);
-        };
-        const mod_name = extractSourceModuleName(source) orelse
-            try rusholme.modules.module_graph.inferModuleName(arena_alloc, fp);
+    for (user_sources.items) |u| {
         try source_modules.append(arena_alloc, .{
-            .module_name = mod_name,
-            .source = source,
+            .module_name = u.module_name,
+            .source = u.source,
             .file_id = next_file_id,
-            .display_path = fp,
+            .display_path = u.path,
         });
         next_file_id += 1;
     }
@@ -1113,10 +1129,11 @@ fn cmdBuild(
 
     // ── Store-mode `.rhi` export ────────────────────────────────────────
     // When `--artifact-dir` is given, write one `.rhi` per locally-compiled
-    // module into the canonical store layout
-    // (`<artifact_dir>/<Module/Path>.rhi`, dots → slashes).  Modules pulled
-    // from `--package-db` already have their `.rhi` in the source db and
-    // are skipped (they have no entry in `session.programs`).
+    // module into the canonical store layout. Boot modules from the
+    // canonical boot sources land under `<artifact_dir>/<pkg>-<version>/`,
+    // arbitrary user modules stay flat at `<artifact_dir>/<Module/Path>.rhi`.
+    // Modules pulled from `--package-db` already have their `.rhi` in the
+    // source db and are skipped (they have no entry in `session.programs`).
     if (artifact_dir) |dir| {
         for (module_order) |mod_name| {
             if (session.programs.get(mod_name) == null) continue; // package-db hit
@@ -1129,7 +1146,8 @@ fn cmdBuild(
                 parsed.module_name
             else
                 mod_name;
-            try writeArtifactRhi(arena_alloc, io, dir, stem_name, iface);
+            const package = bootPackageForSourceModule(source_modules, mod_name);
+            try writeArtifactRhi(arena_alloc, io, dir, stem_name, iface, package);
         }
     }
 
@@ -1288,7 +1306,7 @@ fn cmdBuild(
         std.process.exit(1);
     }
     switch (backend_kind) {
-        .native => try emitNative(arena_alloc, io, session, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params, artifact_dir, no_link),
+        .native => try emitNative(arena_alloc, io, session, source_modules, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params, artifact_dir, no_link),
         .jit => try emitJit(arena_alloc, io, session, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params),
         .wasm => try emitWasm(arena_alloc, io, session, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params),
         .c => {
@@ -1307,14 +1325,16 @@ fn cmdBuild(
 /// Emit native executable (the original cmdBuild logic).
 ///
 /// When `artifact_dir` is non-null, per-module `.bc` files are written into
-/// `<artifact_dir>/<Module/Path>.bc` (dots → slashes) instead of the current
-/// working directory.  When `no_link` is true, the final link step is
-/// skipped — useful when emitting boot-package artifacts that have no
-/// `main`.
+/// `<artifact_dir>/<Module/Path>.bc` (dots → slashes), or under
+/// `<artifact_dir>/<pkg>-<version>/` for canonical boot package modules,
+/// instead of the current working directory.  When `no_link` is true, the
+/// final link step is skipped — useful when emitting boot-package artifacts
+/// that have no `main`.
 fn emitNative(
     allocator: std.mem.Allocator,
     io: Io,
     session: *const rusholme.modules.compile_env.CompileEnv,
+    source_modules: []const rusholme.modules.compile_env.SourceModule,
     module_order: []const []const u8,
     per_module_grin: []const rusholme.grin.ast.Program,
     all_grin: rusholme.grin.ast.Program,
@@ -1397,7 +1417,8 @@ fn emitNative(
         else
             mod_name;
         const bc_path = if (artifact_dir) |dir| blk: {
-            const full_stem = try artifactStem(arena_alloc, dir, bc_stem);
+            const package = bootPackageForSourceModule(source_modules, mod_name);
+            const full_stem = try artifactStem(arena_alloc, dir, bc_stem, package);
             defer arena_alloc.free(full_stem);
             const p = try std.fmt.allocPrint(arena_alloc, "{s}.bc", .{full_stem});
             try ensureParentDirs(io, p);
@@ -2081,11 +2102,14 @@ fn renderDiagnostics(
 /// Read a source file from disk into an owned allocation.
 /// Compute the per-module store path stem (without extension).  Dots in the
 /// module name become path separators so `Data.Maybe` lands under a
-/// `Data/` subdir.  Caller owns the returned slice.
+/// `Data/` subdir.  Canonical boot package modules additionally land under
+/// `<pkg>-<version>/`; all other modules stay flat.  Caller owns the
+/// returned slice.
 fn artifactStem(
     alloc: std.mem.Allocator,
     artifact_dir: []const u8,
     module_name: []const u8,
+    package: ?boot_packages.Package,
 ) ![]u8 {
     const sep = std.fs.path.sep;
     const rel = try alloc.dupe(u8, module_name);
@@ -2093,7 +2117,41 @@ fn artifactStem(
         c.* = sep;
     };
     defer alloc.free(rel);
+    if (package) |pkg| {
+        const pkg_dir = try pkg.dirName(alloc);
+        defer alloc.free(pkg_dir);
+        return std.fs.path.join(alloc, &.{ artifact_dir, pkg_dir, rel });
+    }
     return std.fs.path.join(alloc, &.{ artifact_dir, rel });
+}
+
+/// Return the baked-in source path for a boot module, or `null` if the name
+/// is not one of the driver's auto-prepended boot modules.
+fn bootPathForModule(module_name: []const u8) ?[]const u8 {
+    for (boot_modules) |boot| {
+        if (std.mem.eql(u8, boot.module_name, module_name)) return boot.pathFn();
+    }
+    return null;
+}
+
+/// Return the boot package that owns `module_name` only when the module came
+/// from its canonical boot source.  A user file that shadows a boot module
+/// name (e.g. a local `Prelude.hs`) keeps flat artifact placement.
+fn bootPackageForSourceModule(
+    source_modules: []const rusholme.modules.compile_env.SourceModule,
+    module_name: []const u8,
+) ?boot_packages.Package {
+    const package = boot_packages.packageForModule(module_name) orelse return null;
+    const boot_path = bootPathForModule(module_name) orelse return null;
+    // Match `compileProgram`'s `src_map.put` semantics: when duplicate
+    // source-module names exist, the last entry is the one compiled.
+    var matched: ?rusholme.modules.compile_env.SourceModule = null;
+    for (source_modules) |m| {
+        if (std.mem.eql(u8, m.module_name, module_name)) matched = m;
+    }
+    const m = matched orelse return null;
+    const source_path = m.source_path orelse m.display_path orelse return null;
+    return if (std.mem.eql(u8, source_path, boot_path)) package else null;
 }
 
 /// Create all intermediate directories above `file_path`.  No-op if they
@@ -2104,7 +2162,8 @@ fn ensureParentDirs(io: Io, file_path: []const u8) !void {
     }
 }
 
-/// Write `iface` to `<artifact_dir>/<Module/Path>.rhi`, creating intermediate
+/// Write `iface` to `<artifact_dir>/<Module/Path>.rhi` (or under the boot
+/// package directory for canonical boot modules), creating intermediate
 /// directories as needed.
 fn writeArtifactRhi(
     alloc: std.mem.Allocator,
@@ -2112,8 +2171,9 @@ fn writeArtifactRhi(
     artifact_dir: []const u8,
     module_name: []const u8,
     iface: rusholme.modules.mod_iface.ModIface,
+    package: ?boot_packages.Package,
 ) !void {
-    const stem = try artifactStem(alloc, artifact_dir, module_name);
+    const stem = try artifactStem(alloc, artifact_dir, module_name, package);
     defer alloc.free(stem);
     const rhi_path = try std.fmt.allocPrint(alloc, "{s}.rhi", .{stem});
     defer alloc.free(rhi_path);
@@ -2138,7 +2198,7 @@ test "assembleSourceModules: read-only mode leaves boot cache paths unset" {
 test "artifactStem: dots become path separators under artifact_dir" {
     const testing = std.testing;
     const sep = std.fs.path.sep;
-    const got = try artifactStem(testing.allocator, "/tmp/store", "Data.Maybe");
+    const got = try artifactStem(testing.allocator, "/tmp/store", "Data.Maybe", null);
     defer testing.allocator.free(got);
     const expected = try std.fmt.allocPrint(
         testing.allocator,
@@ -2175,12 +2235,168 @@ test "extractSourceModuleName: missing header returns null" {
 
 test "artifactStem: top-level module name has no subdir" {
     const testing = std.testing;
-    const got = try artifactStem(testing.allocator, "/tmp/store", "Main");
+    const got = try artifactStem(testing.allocator, "/tmp/store", "Main", null);
     defer testing.allocator.free(got);
     const sep = std.fs.path.sep;
     const expected = try std.fmt.allocPrint(testing.allocator, "/tmp/store{c}Main", .{sep});
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, got);
+}
+
+test "artifactStem: boot modules land under <pkg>-<version>" {
+    const testing = std.testing;
+    const sep = std.fs.path.sep;
+
+    const prim_pkg = boot_packages.packageForModule("RHC.Prim") orelse return error.TestUnexpectedResult;
+    const prim_stem = try artifactStem(testing.allocator, "/tmp/store", "RHC.Prim", prim_pkg);
+    defer testing.allocator.free(prim_stem);
+    const expected_prim = try std.fmt.allocPrint(
+        testing.allocator,
+        "/tmp/store{c}rhc-prim-0.1.0{c}RHC{c}Prim",
+        .{ sep, sep, sep },
+    );
+    defer testing.allocator.free(expected_prim);
+    try testing.expectEqualStrings(expected_prim, prim_stem);
+
+    const maybe_pkg = boot_packages.packageForModule("Data.Maybe") orelse return error.TestUnexpectedResult;
+    const maybe_stem = try artifactStem(testing.allocator, "/tmp/store", "Data.Maybe", maybe_pkg);
+    defer testing.allocator.free(maybe_stem);
+    const expected_maybe = try std.fmt.allocPrint(
+        testing.allocator,
+        "/tmp/store{c}base-0.1.0{c}Data{c}Maybe",
+        .{ sep, sep, sep },
+    );
+    defer testing.allocator.free(expected_maybe);
+    try testing.expectEqualStrings(expected_maybe, maybe_stem);
+
+    const foo_stem = try artifactStem(testing.allocator, "/tmp/store", "Foo", null);
+    defer testing.allocator.free(foo_stem);
+    const expected_foo = try std.fmt.allocPrint(testing.allocator, "/tmp/store{c}Foo", .{sep});
+    defer testing.allocator.free(expected_foo);
+    try testing.expectEqualStrings(expected_foo, foo_stem);
+}
+
+test "bootPackageForSourceModule: last entry wins when user shadows boot module" {
+    const testing = std.testing;
+    const compile_env = rusholme.modules.compile_env;
+
+    const modules = [_]compile_env.SourceModule{
+        .{
+            .module_name = "Prelude",
+            .source = "",
+            .file_id = 1,
+            .source_path = getPreludePath(),
+            .display_path = getPreludePath(),
+        },
+        .{
+            .module_name = "Prelude",
+            .source = "",
+            .file_id = 2,
+            .display_path = "/tmp/user/Prelude.hs",
+        },
+    };
+
+    // `compileProgram` keys source modules last-wins, so artifact routing
+    // must inspect the same entry rather than the first boot-source match.
+    try testing.expect(bootPackageForSourceModule(&modules, "Prelude") == null);
+}
+
+test "assembleSourceModules: absolute-path Prelude shadow suppresses boot Prelude" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Prelude.hs",
+        .data = "module Prelude (shadowAnswer) where\nshadowAnswer :: Char\nshadowAnswer = 'x'\n",
+    });
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    const shadow_path = try std.fs.path.join(alloc, &.{ tmp_root, "Prelude.hs" });
+
+    const modules = try assembleSourceModules(alloc, io, &.{shadow_path}, false, false);
+
+    var prelude_count: usize = 0;
+    var shadow_seen = false;
+    var data_maybe_seen = false;
+    for (modules) |m| {
+        if (std.mem.eql(u8, m.module_name, "Prelude")) {
+            prelude_count += 1;
+            if (m.display_path) |p| {
+                if (std.mem.eql(u8, p, shadow_path)) shadow_seen = true;
+            }
+        }
+        if (std.mem.eql(u8, m.module_name, "Data.Maybe")) data_maybe_seen = true;
+    }
+
+    // The header-declared `module Prelude` must suppress the boot Prelude
+    // even when the file path is absolute (path inference would yield
+    // `.tmp....Prelude`), leaving the user module as the only Prelude.
+    try testing.expectEqual(@as(usize, 1), prelude_count);
+    try testing.expect(shadow_seen);
+    try testing.expect(data_maybe_seen);
+    try testing.expect(bootPackageForSourceModule(modules, "Prelude") == null);
+    const maybe_pkg = bootPackageForSourceModule(modules, "Data.Maybe") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("base", maybe_pkg.name);
+}
+
+test "bootPackageForSourceModule: only canonical boot sources get package placement" {
+    const testing = std.testing;
+    const compile_env = rusholme.modules.compile_env;
+
+    const modules = [_]compile_env.SourceModule{
+        .{
+            .module_name = "RHC.Prim",
+            .source = "",
+            .file_id = 1,
+            .display_path = getRhcPrimPath(),
+        },
+        .{
+            .module_name = "Data.Maybe",
+            .source = "",
+            .file_id = 2,
+            .display_path = getDataMaybePath(),
+        },
+        .{
+            .module_name = "GHC.Base",
+            .source = "",
+            .file_id = 3,
+            .source_path = getGhcBasePath(),
+            .display_path = "/some/other/display/path.hs",
+        },
+        .{
+            .module_name = "Prelude",
+            .source = "",
+            .file_id = 4,
+            .display_path = "/tmp/user/Prelude.hs",
+        },
+        .{
+            .module_name = "Foo",
+            .source = "",
+            .file_id = 5,
+            .display_path = "/tmp/user/Foo.hs",
+        },
+    };
+
+    const prim = bootPackageForSourceModule(&modules, "RHC.Prim") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("rhc-prim", prim.name);
+
+    const maybe_pkg = bootPackageForSourceModule(&modules, "Data.Maybe") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("base", maybe_pkg.name);
+
+    const ghc_base = bootPackageForSourceModule(&modules, "GHC.Base") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("rhc-internal", ghc_base.name);
+
+    // A user file shadowing a boot module name must not get package placement.
+    try testing.expect(bootPackageForSourceModule(&modules, "Prelude") == null);
+    try testing.expect(bootPackageForSourceModule(&modules, "Foo") == null);
 }
 
 /// Lexical scan of `source` for the first `module Foo.Bar` declaration.

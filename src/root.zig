@@ -94,6 +94,7 @@ pub const modules = struct {
 
 // Package system
 pub const packages = struct {
+    pub const boot_packages = @import("packages/boot_packages.zig");
     pub const descriptor = @import("packages/descriptor.zig");
     pub const store = @import("packages/store.zig");
     pub const pkg_cmd = @import("packages/pkg_cmd.zig");
