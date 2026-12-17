@@ -909,6 +909,28 @@ pub fn build(b: *std.Build) void {
     });
     const run_pkg_cmd_tests = b.addRunArtifact(pkg_cmd_tests);
 
+    // Cabal compiler-probe harness (#1030) — drives the installed `rhc` with
+    // Cabal's probe sequence and asserts each response shape. Pure fixture
+    // tests always run; integration probes self-gate on the pre-#1029 CLI
+    // and skip cleanly until the GHC-compatible layer lands.
+    const cabal_probe_opts = b.addOptions();
+    cabal_probe_opts.addOption([]const u8, "rhc_path", b.getInstallPath(.bin, "rhc"));
+    const cabal_probe_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/cabal_probe_test.zig"),
+        .target = target,
+    });
+    cabal_probe_test_module.addOptions("cabal_probe_options", cabal_probe_opts);
+    const cabal_probe_tests = b.addTest(.{
+        .name = "cabal-probe-tests",
+        .root_module = cabal_probe_test_module,
+        .filters = test_filters,
+    });
+    // Integration probes subprocess the installed `rhc`, so install it first.
+    cabal_probe_tests.step.dependOn(b.getInstallStep());
+    const run_cabal_probe_tests = b.addRunArtifact(cabal_probe_tests);
+    // The installed binary is external to the run step's cache key; always run.
+    run_cabal_probe_tests.has_side_effects = true;
+
     // Every suite gets its own `test-<name>` step so a change can be checked
     // against the suites it touches without paying for the whole run; `test`
     // still runs them all, in parallel since no run step depends on another.
@@ -931,6 +953,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "cli-e2e", .description = "Run the CLI REPL end-to-end tests", .run = run_cli_e2e_tests },
         .{ .name = "wasm-e2e", .description = "Run the WASM REPL end-to-end tests", .run = run_wasm_e2e_tests },
         .{ .name = "pkg-cmd", .description = "Run the rhc-pkg command tests", .run = run_pkg_cmd_tests },
+        .{ .name = "cabal-probe", .description = "Run the Cabal compiler-probe harness against rhc", .run = run_cabal_probe_tests },
     };
 
     const test_step = b.step("test", "Run all test suites");
