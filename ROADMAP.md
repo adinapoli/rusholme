@@ -696,6 +696,8 @@ These existing issues must be resolved before any Phase 1 work begins:
 | # | Issue | Deps | Status |
 |---|-------|------|--------|
 | [#658](https://github.com/adinapoli/rusholme/issues/658) | Epic: Phase 4 — Cabal compatibility (long-term north star) | Phase 3 complete | :white_circle: |
+| [#1029](https://github.com/adinapoli/rusholme/issues/1029) | rhc CLI: GHC-compatible query flags and driver invocation for Cabal | [#658](https://github.com/adinapoli/rusholme/issues/658) | :large_blue_circle: |
+| [#1030](https://github.com/adinapoli/rusholme/issues/1030) | Cabal compatibility: `rhc` compiler flavour — patch, design doc and probe harness | [#658](https://github.com/adinapoli/rusholme/issues/658), [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :large_blue_circle: |
 | [#920](https://github.com/adinapoli/rusholme/issues/920) | build.zig bootstrap step does not track boot .hs sources — stale rhc-store after editing lib/ | [#837](https://github.com/adinapoli/rusholme/issues/837) | :green_circle: |
 
 ---
