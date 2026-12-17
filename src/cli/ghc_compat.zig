@@ -18,11 +18,18 @@
 //!   `-XHaskell2010` are rejected with explicit diagnostics rather than
 //!   silently ignored.
 //!
-//! Deliberately deferred (parsed and recorded, not yet enforced): package
-//! visibility and unit-id semantics (`-hide-all-packages`, `-package`,
-//! `-package-id`, `-this-unit-id`), CLI `-X` injection into `CompileEnv`,
-//! CPP (`-I`, `-optP`), transitive `--make` import chasing, and separate
-//! `-hidir`/`-hiedir`/`-stubdir` artifact placement.
+//! Deliberately deferred (parsed and recorded, not yet enforced):
+//! - package visibility and unit-id semantics (`-hide-all-packages`,
+//!   `-package`, `-package-id`, `-this-unit-id`, `-no-user-package-db`),
+//!   tracked in: https://github.com/adinapoli/rusholme/issues/1032
+//! - CLI `-X` injection into `CompileEnv` and transitive `--make` import
+//!   chasing, tracked in: https://github.com/adinapoli/rusholme/issues/1033
+//! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
+//!   artifact exclusion, tracked in: https://github.com/adinapoli/rusholme/issues/1034
+//! - `-static`, `-w`/`-W*` enforcement and precise `-f*` flag classification,
+//!   tracked in: https://github.com/adinapoli/rusholme/issues/1035
+//! - CPP (`-I`, `-optP`) and C/asm/object inputs,
+//!   tracked in: https://github.com/adinapoli/rusholme/issues/1036
 //!
 //! Allocations returned by this module use the caller's allocator, which is
 //! expected to be an arena owned by the CLI invocation (or a test arena).
@@ -145,11 +152,23 @@ pub fn formatInfo(allocator: Allocator, ctx: QueryContext) error{OutOfMemory}![]
         .{ .key = "Project name", .value = "The Rusholme Haskell Compiler" },
         .{ .key = "GHC version", .value = version },
         .{ .key = "Project version", .value = version },
+        .{ .key = "Project Unit Id", .value = "rhc-0.1.0" },
         .{ .key = "Booter version", .value = version },
         .{ .key = "Stage", .value = "2" },
         .{ .key = "Build platform", .value = target_platform },
         .{ .key = "Host platform", .value = target_platform },
         .{ .key = "Target platform", .value = target_platform },
+        .{ .key = "C compiler command", .value = "cc" },
+        .{ .key = "C compiler flags", .value = "" },
+        .{ .key = "C++ compiler command", .value = "c++" },
+        .{ .key = "C++ compiler flags", .value = "" },
+        .{ .key = "C compiler link flags", .value = "" },
+        .{ .key = "ld command", .value = "ld" },
+        .{ .key = "ld flags", .value = "" },
+        .{ .key = "ar command", .value = "ar" },
+        .{ .key = "strip command", .value = "strip" },
+        .{ .key = "Support Backpack", .value = "NO" },
+        .{ .key = "Uses unit IDs", .value = "YES" },
         .{ .key = "Have interpreter", .value = "NO" },
         .{ .key = "Object splitting supported", .value = "NO" },
         .{ .key = "Have native code generator", .value = "YES" },
@@ -203,6 +222,7 @@ fn appendHaskellString(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), v
 pub fn formatSupportedLanguages(allocator: Allocator) error{OutOfMemory}![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "Haskell2010\n");
     inline for (std.meta.fields(ast.LanguageExtension)) |field| {
         try out.appendSlice(allocator, field.name);
         try out.append(allocator, '\n');
@@ -279,7 +299,7 @@ fn platformTriple(allocator: Allocator) error{OutOfMemory}![]u8 {
         .openbsd => "openbsd",
         else => @tagName(builtin.os.tag),
     };
-    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ arch, os });
+    return std.fmt.allocPrint(allocator, "{s}-unknown-{s}", .{ arch, os });
 }
 
 // ── Response files ──────────────────────────────────────────────────────────
@@ -467,25 +487,25 @@ pub const DriverOptions = struct {
     output: ?[]const u8 = null,
     opt_level: DriverOptLevel = .O0,
     package_dbs: []const []const u8 = &.{},
-    package_env_clear: bool = false,
-    hide_all_packages: bool = false,
-    packages: []const []const u8 = &.{},
-    package_ids: []const []const u8 = &.{},
-    this_unit_id: ?[]const u8 = null,
-    no_user_package_db: bool = false,
-    building_cabal_package: bool = false,
+    package_env_clear: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    hide_all_packages: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    packages: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    package_ids: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    this_unit_id: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    no_user_package_db: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    building_cabal_package: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     output_dir: ?[]const u8 = null,
     obj_dir: ?[]const u8 = null,
-    hi_dir: ?[]const u8 = null,
-    hie_dir: ?[]const u8 = null,
-    stub_dir: ?[]const u8 = null,
-    import_paths: []const []const u8 = &.{},
-    include_dirs: []const []const u8 = &.{},
-    opt_p: []const []const u8 = &.{},
+    hi_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
+    hie_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
+    stub_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
+    import_paths: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1033
+    include_dirs: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
+    opt_p: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
     haskell2010: bool = false,
-    warnings_suppressed: bool = false,
-    warning_flags: []const []const u8 = &.{},
-    static_linking: bool = false,
+    warnings_suppressed: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
+    warning_flags: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
+    static_linking: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     no_link: bool = false,
     verbosity: ?u8 = null,
     jobs: ?Jobs = null,
@@ -783,6 +803,8 @@ fn consumeStringOption(
 }
 
 fn isUnsupportedCodegenFlag(arg: []const u8) bool {
+    // Broad `-f` classification: tighten when enforcing warning/format flags
+    // (tracked in: https://github.com/adinapoli/rusholme/issues/1035).
     const prefixes = [_][]const u8{
         "-f",
         "-optc",
@@ -796,7 +818,6 @@ fn isUnsupportedCodegenFlag(arg: []const u8) bool {
         "-pgm",
         "-l",
         "-L",
-        "-Wl",
         "-rtsopts",
         "-with-rtsopts",
         "-split-sections",
@@ -1439,34 +1460,44 @@ test "ghc_compat: handleQuery --info is a Haskell-Readable association list" {
     try testing.expect(reader.pos == reader.text.len or reader.text[reader.pos] == '\n');
 
     const expected_platform = try platformTriple(alloc);
-    var saw_ghc_version = false;
-    var saw_platform = false;
-    var saw_rts_ways = false;
-    var saw_libdir = false;
-    var saw_global_db = false;
-    for (pairs.items) |pair| {
-        if (std.mem.eql(u8, pair.key, "GHC version")) {
-            try testing.expectEqualStrings(version, pair.value);
-            saw_ghc_version = true;
-        } else if (std.mem.eql(u8, pair.key, "Target platform")) {
-            try testing.expectEqualStrings(expected_platform, pair.value);
-            saw_platform = true;
-        } else if (std.mem.eql(u8, pair.key, "RTS ways")) {
-            try testing.expectEqualStrings("v", pair.value);
-            saw_rts_ways = true;
-        } else if (std.mem.eql(u8, pair.key, "LibDir")) {
-            try testing.expectEqualStrings(ctx.libdir, pair.value);
-            saw_libdir = true;
-        } else if (std.mem.eql(u8, pair.key, "Global Package DB")) {
-            try testing.expectEqualStrings(ctx.global_package_db, pair.value);
-            saw_global_db = true;
+    var platform_parts = std.mem.splitScalar(u8, expected_platform, '-');
+    try testing.expect(platform_parts.next() != null);
+    try testing.expectEqualStrings("unknown", platform_parts.next() orelse "");
+    try testing.expect(platform_parts.next() != null);
+    try testing.expect(platform_parts.next() == null);
+
+    const required = [_]struct { key: []const u8, value: []const u8 }{
+        .{ .key = "GHC version", .value = version },
+        .{ .key = "Project version", .value = version },
+        .{ .key = "Project Unit Id", .value = "rhc-0.1.0" },
+        .{ .key = "Target platform", .value = expected_platform },
+        .{ .key = "C compiler command", .value = "cc" },
+        .{ .key = "C compiler flags", .value = "" },
+        .{ .key = "C++ compiler command", .value = "c++" },
+        .{ .key = "C++ compiler flags", .value = "" },
+        .{ .key = "C compiler link flags", .value = "" },
+        .{ .key = "ld command", .value = "ld" },
+        .{ .key = "ld flags", .value = "" },
+        .{ .key = "ar command", .value = "ar" },
+        .{ .key = "strip command", .value = "strip" },
+        .{ .key = "Have interpreter", .value = "NO" },
+        .{ .key = "Support Backpack", .value = "NO" },
+        .{ .key = "Uses unit IDs", .value = "YES" },
+        .{ .key = "RTS ways", .value = "v" },
+        .{ .key = "LibDir", .value = ctx.libdir },
+        .{ .key = "Global Package DB", .value = ctx.global_package_db },
+    };
+    for (required) |req| {
+        var found = false;
+        for (pairs.items) |pair| {
+            if (std.mem.eql(u8, pair.key, req.key)) {
+                try testing.expectEqualStrings(req.value, pair.value);
+                found = true;
+                break;
+            }
         }
+        try testing.expect(found);
     }
-    try testing.expect(saw_ghc_version);
-    try testing.expect(saw_platform);
-    try testing.expect(saw_rts_ways);
-    try testing.expect(saw_libdir);
-    try testing.expect(saw_global_db);
 }
 
 test "ghc_compat: handleQuery supported languages/extensions match LanguageExtension" {
@@ -1476,12 +1507,14 @@ test "ghc_compat: handleQuery supported languages/extensions match LanguageExten
     const ctx = QueryContext{ .libdir = "/lib", .global_package_db = "/lib/db" };
 
     var expected: std.ArrayListUnmanaged(u8) = .empty;
+    try expected.appendSlice(alloc, "Haskell2010\n");
     inline for (std.meta.fields(ast.LanguageExtension)) |field| {
         try expected.appendSlice(alloc, field.name);
         try expected.append(alloc, '\n');
     }
     const languages = try formatSupportedLanguages(alloc);
     try testing.expectEqualStrings(expected.items, languages);
+    try testing.expect(std.mem.startsWith(u8, languages, "Haskell2010\n"));
     try testing.expect(std.mem.indexOf(u8, languages, "NoImplicitPrelude\n") != null);
     try testing.expect(std.mem.indexOf(u8, languages, "OverloadedStrings\n") != null);
 
