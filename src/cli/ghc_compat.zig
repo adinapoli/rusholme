@@ -1,0 +1,1524 @@
+//! GHC/Cabal-compatible CLI shell for `rhc` (#1029).
+//!
+//! Provides the query flags and driver invocation contract that Cabal's
+//! `ghc` flavour probes and uses when building packages, mapped onto the
+//! existing `cmdBuild` pipeline.  This is a compatibility *shell* over rhc's
+//! pipeline, not an implementation of GHC semantics:
+//!
+//! - Query mode: `--numeric-version`, `--info`, `--supported-languages`,
+//!   `--supported-extensions`, `--print-libdir`, `--print-global-package-db`,
+//!   and `--show-options`.  Cabal's probes pass `-package-env=-` and
+//!   `-hide-all-packages` alongside these; both are tolerated.
+//! - Driver mode: `--make` (default), `-c`, `@response-file`, and the GHC
+//!   flag set Cabal emits are parsed into `DriverOptions` and mapped to
+//!   `cmdBuild`.  `-c` is compile-only: it sets `--no-link`, emits per-module
+//!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
+//!   not produce an executable, and rejects `-o`.
+//! - Unsupported codegen/link flags and `-X<Extension>` flags other than
+//!   `-XHaskell2010` are rejected with explicit diagnostics rather than
+//!   silently ignored.
+//!
+//! Deliberately deferred (parsed and recorded, not yet enforced): package
+//! visibility and unit-id semantics (`-hide-all-packages`, `-package`,
+//! `-package-id`, `-this-unit-id`), CLI `-X` injection into `CompileEnv`,
+//! CPP (`-I`, `-optP`), transitive `--make` import chasing, and separate
+//! `-hidir`/`-hiedir`/`-stubdir` artifact placement.
+//!
+//! Allocations returned by this module use the caller's allocator, which is
+//! expected to be an arena owned by the CLI invocation (or a test arena).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const ast = @import("../frontend/ast.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const testing = std.testing;
+
+pub const version = "0.1.0";
+
+const max_response_file_depth = 16;
+const max_response_file_bytes = 10 * 1024 * 1024;
+
+// ── Query mode ──────────────────────────────────────────────────────────────
+
+pub const QueryContext = struct {
+    libdir: []const u8,
+    global_package_db: []const u8,
+};
+
+pub const QueryOutcome = union(enum) {
+    output: []const u8,
+    @"error": []const u8,
+};
+
+pub const query_flags = [_][]const u8{
+    "--numeric-version",
+    "--info",
+    "--supported-languages",
+    "--supported-extensions",
+    "--print-libdir",
+    "--print-global-package-db",
+    "--show-options",
+};
+
+pub fn handleQuery(allocator: Allocator, args: []const []const u8, ctx: QueryContext) error{OutOfMemory}!?QueryOutcome {
+    var has_query = false;
+    for (args) |arg| {
+        for (query_flags) |flag| {
+            if (std.mem.eql(u8, arg, flag)) {
+                has_query = true;
+                break;
+            }
+        }
+        if (has_query) break;
+    }
+    if (!has_query) return null;
+
+    var output: std.ArrayListUnmanaged(u8) = .empty;
+    var owns_output = true;
+    defer if (owns_output) output.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--numeric-version")) {
+            try output.appendSlice(allocator, version);
+            try output.append(allocator, '\n');
+        } else if (std.mem.eql(u8, arg, "--info")) {
+            const text = try formatInfo(allocator, ctx);
+            defer allocator.free(text);
+            try output.appendSlice(allocator, text);
+        } else if (std.mem.eql(u8, arg, "--supported-languages") or
+            std.mem.eql(u8, arg, "--supported-extensions"))
+        {
+            const text = try formatSupportedLanguages(allocator);
+            defer allocator.free(text);
+            try output.appendSlice(allocator, text);
+        } else if (std.mem.eql(u8, arg, "--print-libdir")) {
+            try output.appendSlice(allocator, ctx.libdir);
+            try output.append(allocator, '\n');
+        } else if (std.mem.eql(u8, arg, "--print-global-package-db")) {
+            try output.appendSlice(allocator, ctx.global_package_db);
+            try output.append(allocator, '\n');
+        } else if (std.mem.eql(u8, arg, "--show-options")) {
+            const text = try formatShowOptions(allocator);
+            defer allocator.free(text);
+            try output.appendSlice(allocator, text);
+        } else if (std.mem.eql(u8, arg, "-hide-all-packages") or
+            std.mem.eql(u8, arg, "-package-env=-"))
+        {
+            // Package metadata flags tolerated by Cabal's query probes.
+        } else if (std.mem.eql(u8, arg, "-package-env")) {
+            if (i + 1 >= args.len) {
+                return .{ .@"error" = try allocator.dupe(u8, "rhc: -package-env requires an argument") };
+            }
+            i += 1;
+            const value = args[i];
+            if (!std.mem.eql(u8, value, "-")) {
+                return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: unsupported package environment '{s}': only -package-env=- is supported", .{value}) };
+            }
+        } else if (std.mem.startsWith(u8, arg, "-package-env=")) {
+            const value = arg["-package-env=".len..];
+            if (!std.mem.eql(u8, value, "-")) {
+                return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: unsupported package environment '{s}': only -package-env=- is supported", .{value}) };
+            }
+        } else {
+            return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: unsupported argument in query mode: '{s}'", .{arg}) };
+        }
+    }
+
+    const owned = try output.toOwnedSlice(allocator);
+    owns_output = false;
+    return .{ .output = owned };
+}
+
+pub fn formatInfo(allocator: Allocator, ctx: QueryContext) error{OutOfMemory}![]u8 {
+    const target_platform = try platformTriple(allocator);
+    defer allocator.free(target_platform);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const entries = [_]struct { key: []const u8, value: []const u8 }{
+        .{ .key = "Project name", .value = "The Rusholme Haskell Compiler" },
+        .{ .key = "GHC version", .value = version },
+        .{ .key = "Project version", .value = version },
+        .{ .key = "Booter version", .value = version },
+        .{ .key = "Stage", .value = "2" },
+        .{ .key = "Build platform", .value = target_platform },
+        .{ .key = "Host platform", .value = target_platform },
+        .{ .key = "Target platform", .value = target_platform },
+        .{ .key = "Have interpreter", .value = "NO" },
+        .{ .key = "Object splitting supported", .value = "NO" },
+        .{ .key = "Have native code generator", .value = "YES" },
+        .{ .key = "Support SMP", .value = "NO" },
+        .{ .key = "Tables next to code", .value = "YES" },
+        .{ .key = "RTS ways", .value = "v" },
+        .{ .key = "Leading underscore", .value = "NO" },
+        .{ .key = "Debug on", .value = "False" },
+        .{ .key = "LibDir", .value = ctx.libdir },
+        .{ .key = "Global Package DB", .value = ctx.global_package_db },
+        .{ .key = "Dynamic way supported", .value = "NO" },
+        .{ .key = "Profiling way supported", .value = "NO" },
+        .{ .key = "Debug way supported", .value = "NO" },
+    };
+
+    try out.append(allocator, '[');
+    for (entries, 0..) |entry, idx| {
+        if (idx != 0) try out.append(allocator, ',');
+        try out.append(allocator, '(');
+        try appendHaskellString(allocator, &out, entry.key);
+        try out.append(allocator, ',');
+        try appendHaskellString(allocator, &out, entry.value);
+        try out.append(allocator, ')');
+    }
+    try out.appendSlice(allocator, "]\n");
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendHaskellString(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8) error{OutOfMemory}!void {
+    const hex = "0123456789abcdef";
+    try out.append(allocator, '"');
+    for (value) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0...8, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => {
+                try out.appendSlice(allocator, "\\x");
+                try out.append(allocator, hex[c >> 4]);
+                try out.append(allocator, hex[c & 0x0f]);
+                try out.appendSlice(allocator, "\\&");
+            },
+            else => try out.append(allocator, c),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+pub fn formatSupportedLanguages(allocator: Allocator) error{OutOfMemory}![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    inline for (std.meta.fields(ast.LanguageExtension)) |field| {
+        try out.appendSlice(allocator, field.name);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const show_options = [_][]const u8{
+    "--numeric-version",
+    "--info",
+    "--supported-languages",
+    "--supported-extensions",
+    "--print-libdir",
+    "--print-global-package-db",
+    "--show-options",
+    "--make",
+    "-c",
+    "-no-link",
+    "-o",
+    "-O",
+    "-O0",
+    "-O1",
+    "-O2",
+    "-package-db",
+    "-package",
+    "-package-id",
+    "-package-env",
+    "-hide-all-packages",
+    "-this-unit-id",
+    "-no-user-package-db",
+    "-outputdir",
+    "-odir",
+    "-hidir",
+    "-hiedir",
+    "-stubdir",
+    "-i",
+    "-I",
+    "-optP",
+    "-XHaskell2010",
+    "-fbuilding-cabal-package",
+    "-Wmissing-home-modules",
+    "-w",
+    "-W",
+    "-v",
+    "-j",
+    "-static",
+};
+
+pub fn formatShowOptions(allocator: Allocator) error{OutOfMemory}![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (show_options) |opt| {
+        try out.appendSlice(allocator, opt);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn platformTriple(allocator: Allocator) error{OutOfMemory}![]u8 {
+    const arch: []const u8 = switch (builtin.cpu.arch) {
+        .x86_64 => "x86_64",
+        .aarch64 => "aarch64",
+        .x86 => "i386",
+        .arm => "arm",
+        .riscv64 => "riscv64",
+        else => @tagName(builtin.cpu.arch),
+    };
+    const os: []const u8 = switch (builtin.os.tag) {
+        .linux => "linux",
+        .macos => "osx",
+        .windows => "windows",
+        .freebsd => "freebsd",
+        .netbsd => "netbsd",
+        .openbsd => "openbsd",
+        else => @tagName(builtin.os.tag),
+    };
+    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ arch, os });
+}
+
+// ── Response files ──────────────────────────────────────────────────────────
+
+pub const ExpandResult = union(enum) {
+    ok: [][]const u8,
+    @"error": []const u8,
+};
+
+const ExpandFailure = struct {
+    kind: Kind,
+    path: []const u8 = "",
+    detail: []const u8 = "",
+
+    const Kind = enum {
+        file_not_found,
+        cycle,
+        too_deep,
+        unterminated_quote,
+        dangling_escape,
+        read_error,
+    };
+};
+
+const ExpandError = error{ OutOfMemory, ExpandFailed };
+
+pub fn expandResponseFiles(allocator: Allocator, io: Io, args: []const []const u8) error{OutOfMemory}!ExpandResult {
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    var stack: std.ArrayListUnmanaged([]const u8) = .empty;
+    var failure = ExpandFailure{ .kind = .file_not_found };
+    expandArgs(allocator, io, args, ".", 0, &stack, &out, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ExpandFailed => return .{ .@"error" = try formatExpandFailure(allocator, failure) },
+    };
+    return .{ .ok = try out.toOwnedSlice(allocator) };
+}
+
+fn formatExpandFailure(allocator: Allocator, failure: ExpandFailure) error{OutOfMemory}![]u8 {
+    return switch (failure.kind) {
+        .file_not_found => std.fmt.allocPrint(allocator, "rhc: response file not found: '{s}'", .{failure.path}),
+        .cycle => std.fmt.allocPrint(allocator, "rhc: response file cycle detected involving '{s}'", .{failure.path}),
+        .too_deep => std.fmt.allocPrint(allocator, "rhc: response files nested too deeply (max {d}) at '{s}'", .{ max_response_file_depth, failure.path }),
+        .unterminated_quote => std.fmt.allocPrint(allocator, "rhc: unterminated quote in response file '{s}'", .{failure.path}),
+        .dangling_escape => std.fmt.allocPrint(allocator, "rhc: trailing backslash in response file '{s}'", .{failure.path}),
+        .read_error => std.fmt.allocPrint(allocator, "rhc: cannot read response file '{s}': {s}", .{ failure.path, failure.detail }),
+    };
+}
+
+fn expandArgs(
+    allocator: Allocator,
+    io: Io,
+    args: []const []const u8,
+    base_dir: []const u8,
+    depth: usize,
+    stack: *std.ArrayListUnmanaged([]const u8),
+    out: *std.ArrayListUnmanaged([]const u8),
+    failure: *ExpandFailure,
+) ExpandError!void {
+    for (args) |arg| {
+        if (arg.len > 1 and arg[0] == '@') {
+            try expandResponseFile(allocator, io, arg[1..], base_dir, depth, stack, out, failure);
+        } else {
+            try out.append(allocator, arg);
+        }
+    }
+}
+
+fn expandResponseFile(
+    allocator: Allocator,
+    io: Io,
+    raw_path: []const u8,
+    base_dir: []const u8,
+    depth: usize,
+    stack: *std.ArrayListUnmanaged([]const u8),
+    out: *std.ArrayListUnmanaged([]const u8),
+    failure: *ExpandFailure,
+) ExpandError!void {
+    if (depth >= max_response_file_depth) {
+        failure.* = .{ .kind = .too_deep, .path = raw_path };
+        return error.ExpandFailed;
+    }
+    const resolved = try std.fs.path.resolve(allocator, &.{ base_dir, raw_path });
+    for (stack.items) |open_path| {
+        if (std.mem.eql(u8, open_path, resolved)) {
+            failure.* = .{ .kind = .cycle, .path = raw_path };
+            return error.ExpandFailed;
+        }
+    }
+    const content = Dir.readFileAlloc(.cwd(), io, resolved, allocator, .limited(max_response_file_bytes)) catch |err| {
+        failure.* = switch (err) {
+            error.FileNotFound => .{ .kind = .file_not_found, .path = raw_path },
+            error.StreamTooLong => .{ .kind = .read_error, .path = raw_path, .detail = "file exceeds 10 MiB limit" },
+            else => .{ .kind = .read_error, .path = raw_path, .detail = @errorName(err) },
+        };
+        return error.ExpandFailed;
+    };
+
+    var tokens: std.ArrayListUnmanaged([]const u8) = .empty;
+    try tokenizeResponse(allocator, content, raw_path, &tokens, failure);
+
+    try stack.append(allocator, resolved);
+    defer _ = stack.pop();
+    const next_base = std.fs.path.dirname(resolved) orelse ".";
+    try expandArgs(allocator, io, tokens.items, next_base, depth + 1, stack, out, failure);
+}
+
+fn tokenizeResponse(
+    allocator: Allocator,
+    content: []const u8,
+    path: []const u8,
+    tokens: *std.ArrayListUnmanaged([]const u8),
+    failure: *ExpandFailure,
+) ExpandError!void {
+    var i: usize = 0;
+    while (i < content.len) {
+        while (i < content.len and isResponseWhitespace(content[i])) i += 1;
+        if (i >= content.len) break;
+
+        var token: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer token.deinit(allocator);
+
+        while (i < content.len) {
+            const c = content[i];
+            if (isResponseWhitespace(c)) break;
+            if (c == '\\') {
+                i += 1;
+                if (i >= content.len) {
+                    failure.* = .{ .kind = .dangling_escape, .path = path };
+                    return error.ExpandFailed;
+                }
+                try token.append(allocator, content[i]);
+                i += 1;
+            } else if (c == '"' or c == '\'') {
+                const quote = c;
+                i += 1;
+                while (true) {
+                    if (i >= content.len) {
+                        failure.* = .{ .kind = .unterminated_quote, .path = path };
+                        return error.ExpandFailed;
+                    }
+                    const qc = content[i];
+                    if (qc == quote) {
+                        i += 1;
+                        break;
+                    }
+                    if (qc == '\\') {
+                        i += 1;
+                        if (i >= content.len) {
+                            failure.* = .{ .kind = .dangling_escape, .path = path };
+                            return error.ExpandFailed;
+                        }
+                        try token.append(allocator, content[i]);
+                        i += 1;
+                    } else {
+                        try token.append(allocator, qc);
+                        i += 1;
+                    }
+                }
+            } else {
+                try token.append(allocator, c);
+                i += 1;
+            }
+        }
+        try tokens.append(allocator, try token.toOwnedSlice(allocator));
+    }
+}
+
+fn isResponseWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+// ── Driver argument parsing ─────────────────────────────────────────────────
+
+pub const DriverMode = enum { make, compile_only };
+
+pub const DriverOptLevel = enum { O0, O1, O2 };
+
+pub const Jobs = union(enum) {
+    unlimited,
+    n: u32,
+};
+
+pub const DriverOptions = struct {
+    mode: DriverMode = .make,
+    output: ?[]const u8 = null,
+    opt_level: DriverOptLevel = .O0,
+    package_dbs: []const []const u8 = &.{},
+    package_env_clear: bool = false,
+    hide_all_packages: bool = false,
+    packages: []const []const u8 = &.{},
+    package_ids: []const []const u8 = &.{},
+    this_unit_id: ?[]const u8 = null,
+    no_user_package_db: bool = false,
+    building_cabal_package: bool = false,
+    output_dir: ?[]const u8 = null,
+    obj_dir: ?[]const u8 = null,
+    hi_dir: ?[]const u8 = null,
+    hie_dir: ?[]const u8 = null,
+    stub_dir: ?[]const u8 = null,
+    import_paths: []const []const u8 = &.{},
+    include_dirs: []const []const u8 = &.{},
+    opt_p: []const []const u8 = &.{},
+    haskell2010: bool = false,
+    warnings_suppressed: bool = false,
+    warning_flags: []const []const u8 = &.{},
+    static_linking: bool = false,
+    no_link: bool = false,
+    verbosity: ?u8 = null,
+    jobs: ?Jobs = null,
+    inputs: []const []const u8 = &.{},
+};
+
+pub const ParseResult = union(enum) {
+    ok: DriverOptions,
+    @"error": []const u8,
+};
+
+pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{OutOfMemory}!ParseResult {
+    var opts = DriverOptions{};
+
+    var import_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    try import_paths.append(allocator, ".");
+    var package_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var packages: std.ArrayListUnmanaged([]const u8) = .empty;
+    var package_ids: std.ArrayListUnmanaged([]const u8) = .empty;
+    var include_dirs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var opt_p: std.ArrayListUnmanaged([]const u8) = .empty;
+    var warning_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+
+    const simple_value_options = [_]struct { flag: []const u8, target: *?[]const u8 }{
+        .{ .flag = "-o", .target = &opts.output },
+        .{ .flag = "-this-unit-id", .target = &opts.this_unit_id },
+        .{ .flag = "-outputdir", .target = &opts.output_dir },
+        .{ .flag = "-odir", .target = &opts.obj_dir },
+        .{ .flag = "-hidir", .target = &opts.hi_dir },
+        .{ .flag = "-hiedir", .target = &opts.hie_dir },
+        .{ .flag = "-stubdir", .target = &opts.stub_dir },
+    };
+
+    var saw_make = false;
+    var saw_compile_only = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len == 0) return failDriver(allocator, "rhc: empty argument is not valid", .{});
+        if (arg[0] != '-') {
+            try inputs.append(allocator, arg);
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "--make")) {
+            saw_make = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-c")) {
+            saw_compile_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-O")) {
+            opts.opt_level = .O1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-O0")) {
+            opts.opt_level = .O0;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-O1")) {
+            opts.opt_level = .O1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-O2")) {
+            opts.opt_level = .O2;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-O") and arg.len > 1) {
+            return failDriver(allocator, "rhc: unsupported optimisation level '{s}': supported levels are -O, -O0, -O1, -O2", .{arg});
+        }
+
+        if (std.mem.eql(u8, arg, "-hide-all-packages")) {
+            opts.hide_all_packages = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-fbuilding-cabal-package")) {
+            opts.building_cabal_package = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-no-user-package-db")) {
+            opts.no_user_package_db = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-w")) {
+            opts.warnings_suppressed = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-static")) {
+            opts.static_linking = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-no-link")) {
+            opts.no_link = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-XHaskell2010")) {
+            opts.haskell2010 = true;
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "-i")) {
+            import_paths.clearRetainingCapacity();
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-i")) {
+            try import_paths.append(allocator, arg[2..]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-I")) {
+            i += 1;
+            if (i >= args.len) return failDriver(allocator, "rhc: -I requires an argument", .{});
+            if (args[i].len == 0) return failDriver(allocator, "rhc: -I requires a non-empty argument", .{});
+            try include_dirs.append(allocator, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-I")) {
+            const value = arg[2..];
+            if (value.len == 0) return failDriver(allocator, "rhc: -I requires a non-empty argument", .{});
+            try include_dirs.append(allocator, value);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-optP")) {
+            i += 1;
+            if (i >= args.len) return failDriver(allocator, "rhc: -optP requires an argument", .{});
+            if (args[i].len == 0) return failDriver(allocator, "rhc: -optP requires a non-empty argument", .{});
+            try opt_p.append(allocator, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-optP")) {
+            try opt_p.append(allocator, arg["-optP".len..]);
+            continue;
+        }
+
+        var matched_simple = false;
+        for (simple_value_options) |spec| {
+            switch (try consumeStringOption(allocator, args, &i, arg, spec.flag, spec.target)) {
+                .not_matched => {},
+                .matched => matched_simple = true,
+                .@"error" => |msg| return .{ .@"error" = msg },
+            }
+        }
+        if (matched_simple) continue;
+
+        switch (matchValueOption(args, &i, arg, "-package-env")) {
+            .not_matched => {},
+            .missing => return failDriver(allocator, "rhc: -package-env requires an argument", .{}),
+            .value => |value| {
+                if (!std.mem.eql(u8, value, "-")) {
+                    return failDriver(allocator, "rhc: unsupported package environment '{s}': only -package-env=- is supported", .{value});
+                }
+                opts.package_env_clear = true;
+                continue;
+            },
+        }
+        switch (matchValueOption(args, &i, arg, "-package-db")) {
+            .not_matched => {},
+            .missing => return failDriver(allocator, "rhc: -package-db requires an argument", .{}),
+            .value => |value| {
+                if (value.len == 0) return failDriver(allocator, "rhc: -package-db requires a non-empty argument", .{});
+                try package_dbs.append(allocator, value);
+                continue;
+            },
+        }
+        switch (matchValueOption(args, &i, arg, "-package-id")) {
+            .not_matched => {},
+            .missing => return failDriver(allocator, "rhc: -package-id requires an argument", .{}),
+            .value => |value| {
+                if (value.len == 0) return failDriver(allocator, "rhc: -package-id requires a non-empty argument", .{});
+                try package_ids.append(allocator, value);
+                continue;
+            },
+        }
+        switch (matchValueOption(args, &i, arg, "-package")) {
+            .not_matched => {},
+            .missing => return failDriver(allocator, "rhc: -package requires an argument", .{}),
+            .value => |value| {
+                if (value.len == 0) return failDriver(allocator, "rhc: -package requires a non-empty argument", .{});
+                try packages.append(allocator, value);
+                continue;
+            },
+        }
+
+        if (std.mem.startsWith(u8, arg, "-X")) {
+            return failDriver(allocator, "rhc: unsupported language extension '{s}': only -XHaskell2010 is supported", .{arg});
+        }
+        if (std.mem.startsWith(u8, arg, "-Wl")) {
+            return failDriver(allocator, "rhc: unsupported codegen-changing flag '{s}': external linker options are not supported", .{arg});
+        }
+        if (std.mem.startsWith(u8, arg, "-W")) {
+            try warning_flags.append(allocator, arg);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-v")) {
+            opts.verbosity = 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-v")) {
+            const verbosity = std.fmt.parseInt(u8, arg[2..], 10) catch {
+                return failDriver(allocator, "rhc: unsupported option '{s}'", .{arg});
+            };
+            opts.verbosity = verbosity;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-j")) {
+            opts.jobs = .unlimited;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-j")) {
+            const count = std.fmt.parseInt(u32, arg[2..], 10) catch {
+                return failDriver(allocator, "rhc: unsupported option '{s}'", .{arg});
+            };
+            opts.jobs = .{ .n = count };
+            continue;
+        }
+
+        if (isUnsupportedCodegenFlag(arg)) {
+            return failDriver(allocator, "rhc: unsupported codegen-changing flag '{s}': rhc's GHC-compatible driver only supports the native backend", .{arg});
+        }
+        return failDriver(allocator, "rhc: unsupported option '{s}'", .{arg});
+    }
+
+    if (saw_make and saw_compile_only) {
+        return failDriver(allocator, "rhc: --make and -c cannot be used together", .{});
+    }
+    opts.mode = if (saw_compile_only) .compile_only else .make;
+    if (opts.output != null and opts.mode == .compile_only) {
+        return failDriver(allocator, "rhc: -o cannot be combined with -c (compile-only mode does not link)", .{});
+    }
+    if (opts.output != null and opts.no_link) {
+        return failDriver(allocator, "rhc: -o cannot be combined with -no-link (no executable is produced)", .{});
+    }
+    if (inputs.items.len == 0) return failDriver(allocator, "rhc: no input files", .{});
+
+    opts.package_dbs = try package_dbs.toOwnedSlice(allocator);
+    opts.packages = try packages.toOwnedSlice(allocator);
+    opts.package_ids = try package_ids.toOwnedSlice(allocator);
+    opts.import_paths = try import_paths.toOwnedSlice(allocator);
+    opts.include_dirs = try include_dirs.toOwnedSlice(allocator);
+    opts.opt_p = try opt_p.toOwnedSlice(allocator);
+    opts.warning_flags = try warning_flags.toOwnedSlice(allocator);
+    opts.inputs = try inputs.toOwnedSlice(allocator);
+    return .{ .ok = opts };
+}
+
+fn failDriver(allocator: Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!ParseResult {
+    return .{ .@"error" = try std.fmt.allocPrint(allocator, fmt, args) };
+}
+
+const ValueMatch = union(enum) {
+    not_matched,
+    value: []const u8,
+    missing,
+};
+
+fn matchValueOption(args: []const []const u8, i: *usize, arg: []const u8, flag: []const u8) ValueMatch {
+    if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') {
+        return .{ .value = arg[flag.len + 1 ..] };
+    }
+    if (std.mem.eql(u8, arg, flag)) {
+        if (i.* + 1 >= args.len) return .missing;
+        i.* += 1;
+        return .{ .value = args[i.*] };
+    }
+    return .not_matched;
+}
+
+const StringOptionOutcome = union(enum) {
+    not_matched,
+    matched,
+    @"error": []const u8,
+};
+
+fn consumeStringOption(
+    allocator: Allocator,
+    args: []const []const u8,
+    i: *usize,
+    arg: []const u8,
+    flag: []const u8,
+    target: *?[]const u8,
+) error{OutOfMemory}!StringOptionOutcome {
+    switch (matchValueOption(args, i, arg, flag)) {
+        .not_matched => return .not_matched,
+        .missing => return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: {s} requires an argument", .{flag}) },
+        .value => |value| {
+            if (value.len == 0) {
+                return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: {s} requires a non-empty argument", .{flag}) };
+            }
+            target.* = value;
+            return .matched;
+        },
+    }
+}
+
+fn isUnsupportedCodegenFlag(arg: []const u8) bool {
+    const prefixes = [_][]const u8{
+        "-f",
+        "-optc",
+        "-optl",
+        "-opta",
+        "-optF",
+        "-optL",
+        "-dynamic",
+        "-prof",
+        "-threaded",
+        "-pgm",
+        "-l",
+        "-L",
+        "-Wl",
+        "-rtsopts",
+        "-with-rtsopts",
+        "-split-sections",
+        "-no-hs-main",
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, arg, prefix)) return true;
+    }
+    return false;
+}
+
+// ── Input resolution ────────────────────────────────────────────────────────
+
+pub const ResolveResult = union(enum) {
+    ok: [][]const u8,
+    @"error": []const u8,
+};
+
+pub fn resolveInputs(allocator: Allocator, io: Io, opts: *const DriverOptions) error{OutOfMemory}!ResolveResult {
+    var resolved: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (opts.inputs) |raw| {
+        if (isNonHaskellSource(raw)) {
+            return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: unsupported source input '{s}': only Haskell source files (.hs) are supported", .{raw}) };
+        }
+        if (isExplicitFilePath(raw)) {
+            if (!pathExists(io, raw)) {
+                return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: file not found: {s}", .{raw}) };
+            }
+            try resolved.append(allocator, raw);
+            continue;
+        }
+        const module_rel = try moduleRelPath(allocator, raw);
+        var found: ?[]const u8 = null;
+        for (opts.import_paths) |dir| {
+            const candidate = if (dir.len == 0 or std.mem.eql(u8, dir, "."))
+                try allocator.dupe(u8, module_rel)
+            else
+                try std.fs.path.join(allocator, &.{ dir, module_rel });
+            if (pathExists(io, candidate)) {
+                found = candidate;
+                break;
+            }
+            allocator.free(candidate);
+        }
+        if (found) |path| {
+            try resolved.append(allocator, path);
+        } else {
+            return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: cannot find module '{s}' (searched for '{s}' in the import path)", .{ raw, module_rel }) };
+        }
+    }
+    return .{ .ok = try resolved.toOwnedSlice(allocator) };
+}
+
+fn isNonHaskellSource(path: []const u8) bool {
+    const bad_exts = [_][]const u8{ ".c", ".cc", ".cpp", ".cxx", ".s", ".S", ".o", ".a", ".so" };
+    for (bad_exts) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return false;
+}
+
+fn isExplicitFilePath(raw: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, raw, '/') != null) return true;
+    if (std.mem.indexOfScalar(u8, raw, '\\') != null) return true;
+    return std.mem.endsWith(u8, raw, ".hs") or std.mem.endsWith(u8, raw, ".lhs");
+}
+
+fn moduleRelPath(allocator: Allocator, module_name: []const u8) error{OutOfMemory}![]u8 {
+    const out = try allocator.alloc(u8, module_name.len + 3);
+    for (module_name, 0..) |c, idx| {
+        out[idx] = if (c == '.') '/' else c;
+    }
+    @memcpy(out[module_name.len..], ".hs");
+    return out;
+}
+
+fn pathExists(io: Io, path: []const u8) bool {
+    Dir.access(.cwd(), io, path, .{}) catch return false;
+    return true;
+}
+
+// ── Test helpers ────────────────────────────────────────────────────────────
+
+fn testTmpDirPath(allocator: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    const path_z = try Dir.realPathFileAlloc(tmp.dir, testing.io, ".", allocator);
+    defer allocator.free(path_z);
+    return allocator.dupe(u8, path_z);
+}
+
+fn expectStringsEqual(expected: []const []const u8, actual: []const []const u8) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |exp, got| {
+        try testing.expectEqualStrings(exp, got);
+    }
+}
+
+fn expectExpandError(allocator: Allocator, io: Io, args: []const []const u8, needles: []const []const u8) !void {
+    switch (try expandResponseFiles(allocator, io, args)) {
+        .ok => {
+            std.debug.print("expected response-file expansion error for {any}\n", .{args});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            for (needles) |needle| {
+                if (std.mem.indexOf(u8, msg, needle) == null) {
+                    std.debug.print("expansion error '{s}' does not contain '{s}'\n", .{ msg, needle });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        },
+    }
+}
+
+fn expectParseOk(allocator: Allocator, args: []const []const u8) !DriverOptions {
+    switch (try parseDriverArgs(allocator, args)) {
+        .ok => |opts| return opts,
+        .@"error" => |msg| {
+            std.debug.print("unexpected parse error for {any}: {s}\n", .{ args, msg });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectParseError(allocator: Allocator, args: []const []const u8, needles: []const []const u8) !void {
+    switch (try parseDriverArgs(allocator, args)) {
+        .ok => {
+            std.debug.print("expected parse error for {any}\n", .{args});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            for (needles) |needle| {
+                if (std.mem.indexOf(u8, msg, needle) == null) {
+                    std.debug.print("parse error for {any} = '{s}', expected to contain '{s}'\n", .{ args, msg, needle });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        },
+    }
+}
+
+fn expectResolveError(allocator: Allocator, io: Io, opts: *const DriverOptions, needles: []const []const u8) !void {
+    switch (try resolveInputs(allocator, io, opts)) {
+        .ok => {
+            std.debug.print("expected resolve error for inputs {any}\n", .{opts.inputs});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            for (needles) |needle| {
+                if (std.mem.indexOf(u8, msg, needle) == null) {
+                    std.debug.print("resolve error '{s}' does not contain '{s}'\n", .{ msg, needle });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        },
+    }
+}
+
+fn expectQueryOutput(allocator: Allocator, args: []const []const u8, ctx: QueryContext, expected: []const u8) !void {
+    const outcome = (try handleQuery(allocator, args, ctx)) orelse {
+        std.debug.print("expected query outcome for {any}\n", .{args});
+        return error.TestUnexpectedResult;
+    };
+    switch (outcome) {
+        .output => |text| try testing.expectEqualStrings(expected, text),
+        .@"error" => |msg| {
+            std.debug.print("unexpected query error for {any}: {s}\n", .{ args, msg });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectQueryError(allocator: Allocator, args: []const []const u8, ctx: QueryContext, needles: []const []const u8) !void {
+    const outcome = (try handleQuery(allocator, args, ctx)) orelse {
+        std.debug.print("expected query error outcome for {any}\n", .{args});
+        return error.TestUnexpectedResult;
+    };
+    switch (outcome) {
+        .output => {
+            std.debug.print("expected query error for {any}\n", .{args});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            for (needles) |needle| {
+                if (std.mem.indexOf(u8, msg, needle) == null) {
+                    std.debug.print("query error '{s}' does not contain '{s}'\n", .{ msg, needle });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        },
+    }
+}
+
+// ── Unit tests ──────────────────────────────────────────────────────────────
+
+test "ghc_compat: expandResponseFiles tokenizes quotes, escapes and nested files" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "inner.rsp",
+        .data = "-O2 \"last arg\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outer.rsp",
+        .data = "-package-env=-\n--make \"two words\" 'single quoted' back\\ slash mid\"token\"\n@inner.rsp\n",
+    });
+    const outer = try std.fs.path.join(alloc, &.{ dir, "outer.rsp" });
+    const outer_arg = try std.fmt.allocPrint(alloc, "@{s}", .{outer});
+
+    const result = try expandResponseFiles(alloc, io, &.{ "@", "-optP@x", outer_arg });
+    switch (result) {
+        .@"error" => |msg| {
+            std.debug.print("unexpected expansion error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+        .ok => |tokens| {
+            const expected = [_][]const u8{
+                "@",
+                "-optP@x",
+                "-package-env=-",
+                "--make",
+                "two words",
+                "single quoted",
+                "back slash",
+                "midtoken",
+                "-O2",
+                "last arg",
+            };
+            try testing.expectEqual(expected.len, tokens.len);
+            for (expected, tokens) |exp, got| {
+                try testing.expectEqualStrings(exp, got);
+            }
+        },
+    }
+}
+
+test "ghc_compat: expandResponseFiles reports missing, cycle, depth, quote and escape errors" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    const missing = try std.fmt.allocPrint(alloc, "@{s}/missing.rsp", .{dir});
+    try expectExpandError(alloc, io, &.{missing}, &.{ "not found", "missing.rsp" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "cycle.rsp", .data = "@cycle.rsp\n" });
+    const cycle = try std.fmt.allocPrint(alloc, "@{s}/cycle.rsp", .{dir});
+    try expectExpandError(alloc, io, &.{cycle}, &.{ "cycle", "cycle.rsp" });
+
+    const depth_files = max_response_file_depth + 2;
+    var i: usize = 0;
+    while (i < depth_files) : (i += 1) {
+        const name = try std.fmt.allocPrint(alloc, "d{d}.rsp", .{i});
+        const content = if (i + 1 == depth_files)
+            "--make\n"
+        else
+            try std.fmt.allocPrint(alloc, "@d{d}.rsp\n", .{i + 1});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = content });
+    }
+    const depth_arg = try std.fmt.allocPrint(alloc, "@{s}/d0.rsp", .{dir});
+    const depth_leaf = try std.fmt.allocPrint(alloc, "d{d}.rsp", .{max_response_file_depth});
+    try expectExpandError(alloc, io, &.{depth_arg}, &.{ "nested too deeply", depth_leaf });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quote.rsp", .data = "--make \"oops\n" });
+    const quote_arg = try std.fmt.allocPrint(alloc, "@{s}/quote.rsp", .{dir});
+    try expectExpandError(alloc, io, &.{quote_arg}, &.{ "unterminated quote", "quote.rsp" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "escape.rsp", .data = "--make foo\\" });
+    const escape_arg = try std.fmt.allocPrint(alloc, "@{s}/escape.rsp", .{dir});
+    try expectExpandError(alloc, io, &.{escape_arg}, &.{ "trailing backslash", "escape.rsp" });
+}
+
+test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const args = [_][]const u8{
+        "-package-env=-",
+        "--make",
+        "-no-link",
+        "-fbuilding-cabal-package",
+        "-O",
+        "-static",
+        "-outputdir",
+        "dist/build",
+        "-odir",
+        "dist/o",
+        "-hidir",
+        "dist/hi",
+        "-hiedir",
+        "dist/hie",
+        "-stubdir",
+        "dist/stub",
+        "-i",
+        "-iapp",
+        "-i.",
+        "-Idist/include",
+        "-optP-include",
+        "-optPdist/ghc-options",
+        "-this-unit-id",
+        "main-1.0",
+        "-hide-all-packages",
+        "-Wmissing-home-modules",
+        "-no-user-package-db",
+        "-package-db",
+        "dist/pkgdb",
+        "-package-id",
+        "base-4.0",
+        "-package=bytestring",
+        "-XHaskell2010",
+        "app/Main.hs",
+        "Helper",
+        "-v0",
+        "-j4",
+        "-w",
+    };
+    const opts = try expectParseOk(alloc, &args);
+
+    try testing.expectEqual(DriverMode.make, opts.mode);
+    try testing.expect(opts.no_link);
+    try testing.expect(opts.building_cabal_package);
+    try testing.expectEqual(DriverOptLevel.O1, opts.opt_level);
+    try testing.expect(opts.static_linking);
+    try testing.expectEqualStrings("dist/build", opts.output_dir.?);
+    try testing.expectEqualStrings("dist/o", opts.obj_dir.?);
+    try testing.expectEqualStrings("dist/hi", opts.hi_dir.?);
+    try testing.expectEqualStrings("dist/hie", opts.hie_dir.?);
+    try testing.expectEqualStrings("dist/stub", opts.stub_dir.?);
+    try expectStringsEqual(&.{ "app", "." }, opts.import_paths);
+    try expectStringsEqual(&.{"dist/include"}, opts.include_dirs);
+    try expectStringsEqual(&.{ "-include", "dist/ghc-options" }, opts.opt_p);
+    try testing.expectEqualStrings("main-1.0", opts.this_unit_id.?);
+    try testing.expect(opts.hide_all_packages);
+    try expectStringsEqual(&.{"-Wmissing-home-modules"}, opts.warning_flags);
+    try testing.expect(opts.no_user_package_db);
+    try expectStringsEqual(&.{"dist/pkgdb"}, opts.package_dbs);
+    try expectStringsEqual(&.{"base-4.0"}, opts.package_ids);
+    try expectStringsEqual(&.{"bytestring"}, opts.packages);
+    try testing.expect(opts.haskell2010);
+    try testing.expect(opts.package_env_clear);
+    try testing.expectEqual(@as(?u8, 0), opts.verbosity);
+    try testing.expectEqual(Jobs{ .n = 4 }, opts.jobs.?);
+    try testing.expect(opts.warnings_suppressed);
+    try expectStringsEqual(&.{ "app/Main.hs", "Helper" }, opts.inputs);
+}
+
+test "ghc_compat: parseDriverArgs handles -c, -o and optimisation levels" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const default_opts = try expectParseOk(alloc, &.{"Main.hs"});
+    try testing.expectEqual(DriverMode.make, default_opts.mode);
+    try testing.expectEqual(DriverOptLevel.O0, default_opts.opt_level);
+    try testing.expect(default_opts.output == null);
+    try expectStringsEqual(&.{"."}, default_opts.import_paths);
+
+    const compile_opts = try expectParseOk(alloc, &.{ "-c", "Main.hs", "-outputdir", "out", "-O2" });
+    try testing.expectEqual(DriverMode.compile_only, compile_opts.mode);
+    try testing.expectEqual(DriverOptLevel.O2, compile_opts.opt_level);
+    try testing.expectEqualStrings("out", compile_opts.output_dir.?);
+    try testing.expect(compile_opts.output == null);
+
+    const link_opts = try expectParseOk(alloc, &.{ "Main.hs", "-o", "app", "-O" });
+    try testing.expectEqual(DriverMode.make, link_opts.mode);
+    try testing.expectEqual(DriverOptLevel.O1, link_opts.opt_level);
+    try testing.expectEqualStrings("app", link_opts.output.?);
+
+    const o0_opts = try expectParseOk(alloc, &.{ "-O0", "Main.hs" });
+    try testing.expectEqual(DriverOptLevel.O0, o0_opts.opt_level);
+
+    const jobs_unlimited = try expectParseOk(alloc, &.{ "-j", "Main.hs" });
+    try testing.expectEqual(Jobs.unlimited, jobs_unlimited.jobs.?);
+
+    try expectParseError(alloc, &.{ "-O3", "Main.hs" }, &.{"unsupported optimisation level"});
+    try expectParseError(alloc, &.{ "-Os", "Main.hs" }, &.{"unsupported optimisation level"});
+    try expectParseError(alloc, &.{ "-Oz", "Main.hs" }, &.{"unsupported optimisation level"});
+    try expectParseError(alloc, &.{ "-c", "-o", "x", "Main.hs" }, &.{ "-o", "-c" });
+    try expectParseError(alloc, &.{ "-no-link", "-o", "x", "Main.hs" }, &.{ "-o", "-no-link" });
+    try expectParseError(alloc, &.{ "--make", "-c", "Main.hs" }, &.{ "--make", "-c" });
+    try expectParseError(alloc, &.{ "Main.hs", "-o" }, &.{"-o requires an argument"});
+    try expectParseError(alloc, &.{"-c"}, &.{"no input files"});
+}
+
+test "ghc_compat: parseDriverArgs handles -i reset semantics" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const default_opts = try expectParseOk(alloc, &.{"Main.hs"});
+    try expectStringsEqual(&.{"."}, default_opts.import_paths);
+
+    const appended = try expectParseOk(alloc, &.{ "-ia", "Main.hs" });
+    try expectStringsEqual(&.{ ".", "a" }, appended.import_paths);
+
+    const reset = try expectParseOk(alloc, &.{ "-ia", "-i", "-ib", "-ic", "Main.hs" });
+    try expectStringsEqual(&.{ "b", "c" }, reset.import_paths);
+
+    const cleared = try expectParseOk(alloc, &.{ "-i", "Main.hs" });
+    try testing.expectEqual(@as(usize, 0), cleared.import_paths.len);
+}
+
+test "ghc_compat: parseDriverArgs handles package-env and modes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const attached = try expectParseOk(alloc, &.{ "-package-env=-", "Main.hs" });
+    try testing.expect(attached.package_env_clear);
+
+    const separate = try expectParseOk(alloc, &.{ "-package-env", "-", "Main.hs" });
+    try testing.expect(separate.package_env_clear);
+
+    try expectParseError(alloc, &.{ "-package-env=foo", "Main.hs" }, &.{"only -package-env=-"});
+    try expectParseError(alloc, &.{ "-package-env", "foo", "Main.hs" }, &.{"only -package-env=-"});
+    try expectParseError(alloc, &.{ "-package-env", "Main.hs" }, &.{"only -package-env=-"});
+    try expectParseError(alloc, &.{ "Main.hs", "-package-env" }, &.{"-package-env requires an argument"});
+}
+
+test "ghc_compat: parseDriverArgs rejects unsupported codegen and language flags" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const codegen_flags = [_][]const u8{
+        "-fllvm",
+        "-dynamic",
+        "-prof",
+        "-threaded",
+        "-fPIC",
+        "-fno-code",
+        "-optc-O2",
+        "-optl-lm",
+        "-opta-x",
+        "-lm",
+        "-L/tmp",
+    };
+    for (codegen_flags) |flag| {
+        const args = [_][]const u8{ flag, "Main.hs" };
+        try expectParseError(alloc, &args, &.{ "unsupported codegen-changing flag", flag });
+    }
+
+    try expectParseError(alloc, &.{ "-XArrows", "Main.hs" }, &.{ "unsupported language extension", "-XHaskell2010", "-XArrows" });
+    try expectParseError(alloc, &.{ "--frobnicate", "Main.hs" }, &.{ "unsupported option", "--frobnicate" });
+}
+
+test "ghc_compat: resolveInputs resolves files and modules over import path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Main.hs", .data = "module Main where\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.hs", .data = "module Helper where\n" });
+    try tmp.dir.createDirPath(io, "Data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Foo.hs", .data = "module Data.Foo where\n" });
+
+    const main_path = try std.fs.path.join(alloc, &.{ dir, "Main.hs" });
+    const helper_path = try std.fs.path.join(alloc, &.{ dir, "Helper.hs" });
+    const data_foo_path = try std.fs.path.join(alloc, &.{ dir, "Data", "Foo.hs" });
+
+    const opts = DriverOptions{
+        .inputs = &.{ main_path, "Helper", "Data.Foo" },
+        .import_paths = &.{dir},
+    };
+    switch (try resolveInputs(alloc, io, &opts)) {
+        .@"error" => |msg| {
+            std.debug.print("unexpected resolve error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+        .ok => |files| {
+            try testing.expectEqual(@as(usize, 3), files.len);
+            try testing.expectEqualStrings(main_path, files[0]);
+            try testing.expectEqualStrings(helper_path, files[1]);
+            try testing.expectEqualStrings(data_foo_path, files[2]);
+        },
+    }
+}
+
+test "ghc_compat: resolveInputs rejects missing modules, missing files and C inputs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    const missing_module = DriverOptions{
+        .inputs = &.{"NoSuchModule"},
+        .import_paths = &.{dir},
+    };
+    try expectResolveError(alloc, io, &missing_module, &.{ "cannot find module", "NoSuchModule" });
+
+    const missing_path = try std.fs.path.join(alloc, &.{ dir, "missing.hs" });
+    const missing_file = DriverOptions{
+        .inputs = &.{missing_path},
+        .import_paths = &.{dir},
+    };
+    try expectResolveError(alloc, io, &missing_file, &.{ "file not found", "missing.hs" });
+
+    const bad_inputs = [_][]const u8{ "foo.c", "foo.cxx", "foo.s", "foo.S" };
+    for (bad_inputs) |name| {
+        const opts = DriverOptions{
+            .inputs = &.{name},
+            .import_paths = &.{dir},
+        };
+        try expectResolveError(alloc, io, &opts, &.{ "Haskell", name });
+    }
+}
+
+test "ghc_compat: handleQuery --numeric-version and --print-*" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const ctx = QueryContext{
+        .libdir = "/opt/rhc/lib",
+        .global_package_db = "/opt/rhc/lib/rhc-store",
+    };
+
+    try expectQueryOutput(alloc, &.{"--numeric-version"}, ctx, "0.1.0\n");
+    try expectQueryOutput(alloc, &.{"--print-libdir"}, ctx, "/opt/rhc/lib\n");
+    try expectQueryOutput(alloc, &.{ "-package-env=-", "--print-global-package-db" }, ctx, "/opt/rhc/lib/rhc-store\n");
+    try expectQueryOutput(alloc, &.{ "-package-env=-", "--print-libdir", "-hide-all-packages" }, ctx, "/opt/rhc/lib\n");
+    try expectQueryOutput(alloc, &.{ "-package-env", "-", "--print-libdir" }, ctx, "/opt/rhc/lib\n");
+
+    try testing.expect((try handleQuery(alloc, &.{ "--make", "Main.hs" }, ctx)) == null);
+
+    try expectQueryError(alloc, &.{ "--info", "--make" }, ctx, &.{ "unsupported argument in query mode", "--make" });
+    try expectQueryError(alloc, &.{ "-package-env=other", "--info" }, ctx, &.{"only -package-env=-"});
+    try expectQueryError(alloc, &.{ "-package-env", "other", "--info" }, ctx, &.{"only -package-env=-"});
+}
+
+test "ghc_compat: handleQuery --info is a Haskell-Readable association list" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const ctx = QueryContext{
+        .libdir = "/tmp/rhc \"lib\"\\bin",
+        .global_package_db = "/tmp/rhc/db\nline",
+    };
+
+    const outcome = (try handleQuery(alloc, &.{ "-package-env=-", "--info" }, ctx)).?;
+    const info = switch (outcome) {
+        .output => |text| text,
+        .@"error" => |msg| {
+            std.debug.print("unexpected --info error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+
+    const Pair = struct { key: []const u8, value: []const u8 };
+    const Reader = struct {
+        allocator: Allocator,
+        text: []const u8,
+        pos: usize = 0,
+
+        fn expectChar(self: *@This(), c: u8) !void {
+            if (self.pos >= self.text.len or self.text[self.pos] != c) {
+                std.debug.print("expected '{c}' at {d} in: {s}\n", .{ c, self.pos, self.text });
+                return error.TestUnexpectedResult;
+            }
+            self.pos += 1;
+        }
+
+        fn parseString(self: *@This(), out: *std.ArrayListUnmanaged(u8)) !void {
+            try self.expectChar('"');
+            while (self.pos < self.text.len) {
+                const c = self.text[self.pos];
+                self.pos += 1;
+                if (c == '"') return;
+                if (c != '\\') {
+                    try out.append(self.allocator, c);
+                    continue;
+                }
+                if (self.pos >= self.text.len) return error.TestUnexpectedResult;
+                const esc = self.text[self.pos];
+                self.pos += 1;
+                switch (esc) {
+                    '\\' => try out.append(self.allocator, '\\'),
+                    '"' => try out.append(self.allocator, '"'),
+                    'n' => try out.append(self.allocator, '\n'),
+                    'r' => try out.append(self.allocator, '\r'),
+                    't' => try out.append(self.allocator, '\t'),
+                    'x' => {
+                        if (self.pos + 2 > self.text.len) return error.TestUnexpectedResult;
+                        const byte = std.fmt.parseInt(u8, self.text[self.pos .. self.pos + 2], 16) catch return error.TestUnexpectedResult;
+                        self.pos += 2;
+                        if (self.pos + 2 > self.text.len or self.text[self.pos] != '\\' or self.text[self.pos + 1] != '&') {
+                            return error.TestUnexpectedResult;
+                        }
+                        self.pos += 2;
+                        try out.append(self.allocator, byte);
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    var pairs: std.ArrayListUnmanaged(Pair) = .empty;
+    var reader = Reader{ .allocator = alloc, .text = info };
+    try reader.expectChar('[');
+    while (true) {
+        if (reader.pos < reader.text.len and reader.text[reader.pos] == ']') break;
+        try reader.expectChar('(');
+        var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+        try reader.parseString(&key_buf);
+        try reader.expectChar(',');
+        var value_buf: std.ArrayListUnmanaged(u8) = .empty;
+        try reader.parseString(&value_buf);
+        try reader.expectChar(')');
+        try pairs.append(alloc, .{ .key = key_buf.items, .value = value_buf.items });
+        if (reader.pos < reader.text.len and reader.text[reader.pos] == ',') {
+            reader.pos += 1;
+            continue;
+        }
+        break;
+    }
+    try reader.expectChar(']');
+    try testing.expect(reader.pos == reader.text.len or reader.text[reader.pos] == '\n');
+
+    const expected_platform = try platformTriple(alloc);
+    var saw_ghc_version = false;
+    var saw_platform = false;
+    var saw_rts_ways = false;
+    var saw_libdir = false;
+    var saw_global_db = false;
+    for (pairs.items) |pair| {
+        if (std.mem.eql(u8, pair.key, "GHC version")) {
+            try testing.expectEqualStrings(version, pair.value);
+            saw_ghc_version = true;
+        } else if (std.mem.eql(u8, pair.key, "Target platform")) {
+            try testing.expectEqualStrings(expected_platform, pair.value);
+            saw_platform = true;
+        } else if (std.mem.eql(u8, pair.key, "RTS ways")) {
+            try testing.expectEqualStrings("v", pair.value);
+            saw_rts_ways = true;
+        } else if (std.mem.eql(u8, pair.key, "LibDir")) {
+            try testing.expectEqualStrings(ctx.libdir, pair.value);
+            saw_libdir = true;
+        } else if (std.mem.eql(u8, pair.key, "Global Package DB")) {
+            try testing.expectEqualStrings(ctx.global_package_db, pair.value);
+            saw_global_db = true;
+        }
+    }
+    try testing.expect(saw_ghc_version);
+    try testing.expect(saw_platform);
+    try testing.expect(saw_rts_ways);
+    try testing.expect(saw_libdir);
+    try testing.expect(saw_global_db);
+}
+
+test "ghc_compat: handleQuery supported languages/extensions match LanguageExtension" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const ctx = QueryContext{ .libdir = "/lib", .global_package_db = "/lib/db" };
+
+    var expected: std.ArrayListUnmanaged(u8) = .empty;
+    inline for (std.meta.fields(ast.LanguageExtension)) |field| {
+        try expected.appendSlice(alloc, field.name);
+        try expected.append(alloc, '\n');
+    }
+    const languages = try formatSupportedLanguages(alloc);
+    try testing.expectEqualStrings(expected.items, languages);
+    try testing.expect(std.mem.indexOf(u8, languages, "NoImplicitPrelude\n") != null);
+    try testing.expect(std.mem.indexOf(u8, languages, "OverloadedStrings\n") != null);
+
+    try expectQueryOutput(alloc, &.{"--supported-languages"}, ctx, languages);
+    try expectQueryOutput(alloc, &.{ "-package-env=-", "--supported-languages" }, ctx, languages);
+    try expectQueryOutput(alloc, &.{"--supported-extensions"}, ctx, languages);
+}
+
+test "ghc_compat: handleQuery --show-options and -package-env=- tolerance" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const ctx = QueryContext{ .libdir = "/lib", .global_package_db = "/lib/db" };
+
+    const outcome = (try handleQuery(alloc, &.{"--show-options"}, ctx)).?;
+    const output = switch (outcome) {
+        .output => |text| text,
+        .@"error" => |msg| {
+            std.debug.print("unexpected --show-options error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expect(std.mem.indexOf(u8, output, "--make\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-O2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-c\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-XHaskell2010\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "--info\n") != null);
+
+    try expectQueryOutput(alloc, &.{ "-package-env=-", "--show-options" }, ctx, output);
+
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        lines += 1;
+        try testing.expect(line[0] == '-');
+    }
+    try testing.expect(lines > 20);
+}

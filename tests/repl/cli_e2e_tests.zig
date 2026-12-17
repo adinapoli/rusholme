@@ -173,6 +173,13 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
+/// Resolve the absolute path of a `testing.tmpDir` directory.
+fn tmpDirPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    const path_z = try Io.Dir.realPathFileAlloc(tmp.dir, testing.io, ".", allocator);
+    defer allocator.free(path_z);
+    return allocator.dupe(u8, path_z);
+}
+
 /// Strip ANSI CSI escape sequences (`ESC [ ... final-byte`) from `text`.
 fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -968,4 +975,217 @@ test "cli e2e: import specs #823 — operator method sublist import works" {
     defer run.deinit(testing.allocator);
     try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
     try testing.expectEqualStrings("True\n", run.stdout);
+}
+
+// ── GHC/Cabal-compatible CLI surface (#1029) ───────────────────────────────
+
+test "cli e2e: ghc compat query flags" {
+    const allocator = testing.allocator;
+
+    const numeric = try runRhc(allocator, &.{"--numeric-version"});
+    defer numeric.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, numeric.term);
+    try testing.expectEqualStrings("0.1.0\n", numeric.stdout);
+    try testing.expectEqualStrings("", numeric.stderr);
+
+    const languages = try runRhc(allocator, &.{ "-package-env=-", "--supported-languages" });
+    defer languages.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, languages.term);
+    try expectContains(languages.stdout, "NoImplicitPrelude\n");
+    try expectContains(languages.stdout, "OverloadedStrings\n");
+    try expectContains(languages.stdout, "ScopedTypeVariables\n");
+    try expectContains(languages.stdout, "TypeApplications\n");
+    try testing.expectEqualStrings("", languages.stderr);
+
+    const extensions = try runRhc(allocator, &.{"--supported-extensions"});
+    defer extensions.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, extensions.term);
+    try testing.expectEqualStrings(languages.stdout, extensions.stdout);
+    try testing.expectEqualStrings("", extensions.stderr);
+
+    const libdir = try runRhc(allocator, &.{ "-package-env=-", "--print-libdir", "-hide-all-packages" });
+    defer libdir.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, libdir.term);
+    try testing.expect(libdir.stdout.len > 1);
+    try testing.expect(libdir.stdout[libdir.stdout.len - 1] == '\n');
+    try testing.expectEqualStrings("", libdir.stderr);
+
+    const global_db = try runRhc(allocator, &.{ "-package-env=-", "--print-global-package-db" });
+    defer global_db.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, global_db.term);
+    try testing.expect(global_db.stdout.len > 1);
+    try testing.expect(global_db.stdout[global_db.stdout.len - 1] == '\n');
+    try testing.expectEqualStrings("", global_db.stderr);
+
+    const options = try runRhc(allocator, &.{"--show-options"});
+    defer options.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, options.term);
+    try expectContains(options.stdout, "--make\n");
+    try expectContains(options.stdout, "-O2\n");
+    try expectContains(options.stdout, "-package-db\n");
+    try expectContains(options.stdout, "-c\n");
+    try testing.expectEqualStrings("", options.stderr);
+}
+
+test "cli e2e: ghc compat --info is a Read-able association list" {
+    const allocator = testing.allocator;
+    const result = try runRhc(allocator, &.{ "-package-env=-", "--info" });
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expect(result.stdout.len > 2);
+    try testing.expectEqual(@as(u8, '['), result.stdout[0]);
+    const trimmed = std.mem.trimEnd(u8, result.stdout, "\r\n");
+    try testing.expectEqual(@as(u8, ']'), trimmed[trimmed.len - 1]);
+    try expectContains(result.stdout, "(\"GHC version\",\"0.1.0\")");
+    try expectContains(result.stdout, "(\"Target platform\",\"");
+    try expectContains(result.stdout, "(\"RTS ways\",\"v\")");
+    try expectContains(result.stdout, "(\"LibDir\",\"");
+    try expectContains(result.stdout, "(\"Global Package DB\",\"");
+    try testing.expect(std.mem.indexOfScalar(u8, result.stdout, '\n') == result.stdout.len - 1);
+}
+
+test "cli e2e: ghc compat response-file --make builds runnable executable" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.createDirPath(io, "pkgdb");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Helper.hs",
+        .data = "module Helper where\n\ngreeting = \"ghc-compat-ok\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/Main.hs",
+        .data = "module Main where\n\nimport Helper\n\nmain :: IO ()\nmain = putStrLn greeting\n",
+    });
+
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "app", "Main.hs" });
+    defer allocator.free(main_path);
+    const app_dir = try std.fs.path.join(allocator, &.{ dir, "app" });
+    defer allocator.free(app_dir);
+    const build_dir = try std.fs.path.join(allocator, &.{ dir, "build" });
+    defer allocator.free(build_dir);
+    const pkgdb_dir = try std.fs.path.join(allocator, &.{ dir, "pkgdb" });
+    defer allocator.free(pkgdb_dir);
+    const include_dir = try std.fs.path.join(allocator, &.{ dir, "include" });
+    defer allocator.free(include_dir);
+    const ghc_options = try std.fs.path.join(allocator, &.{ dir, "ghc-options" });
+    defer allocator.free(ghc_options);
+    const bin_path = try std.fs.path.join(allocator, &.{ dir, "app-bin" });
+    defer allocator.free(bin_path);
+
+    var rsp_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer rsp_buf.deinit(allocator);
+    try rsp_buf.appendSlice(allocator, "-package-env=-\n--make\n-fbuilding-cabal-package\n-O\n-static\n");
+    try rsp_buf.print(allocator, "-outputdir {s}\n-odir {s}\n-hidir {s}\n-hiedir {s}\n-stubdir {s}\n", .{ build_dir, build_dir, build_dir, build_dir, build_dir });
+    try rsp_buf.print(allocator, "-i\n-i{s}\n-i{s}\n-I{s}\n-optP-include\n-optP{s}\n", .{ app_dir, dir, include_dir, ghc_options });
+    try rsp_buf.appendSlice(allocator, "-this-unit-id main-1.0\n-hide-all-packages\n-Wmissing-home-modules\n-no-user-package-db\n");
+    try rsp_buf.print(allocator, "-package-db {s}\n-package-id base-4.0\n-XHaskell2010\n{s}\nHelper\n-o {s}\n", .{ pkgdb_dir, main_path, bin_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cabal.rsp", .data = rsp_buf.items });
+
+    const rsp_path = try std.fs.path.join(allocator, &.{ dir, "cabal.rsp" });
+    defer allocator.free(rsp_path);
+    const rsp_arg = try std.fmt.allocPrint(allocator, "@{s}", .{rsp_path});
+    defer allocator.free(rsp_arg);
+
+    const result = try runRhc(allocator, &.{rsp_arg});
+    defer result.deinit(allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc @cabal.rsp failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    const run = try runProgram(allocator, bin_path);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("ghc-compat-ok\n", run.stdout);
+
+    try tmp.dir.access(io, "build/Main.bc", .{});
+    try tmp.dir.access(io, "build/Helper.bc", .{});
+}
+
+test "cli e2e: ghc compat -c emits artifacts without linking" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"compiled-only\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir, "out" });
+    defer allocator.free(out_dir);
+
+    const result = try runRhc(allocator, &.{ "-package-env=-", "-c", "-outputdir", out_dir, "-O0", main_path });
+    defer result.deinit(allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc -c failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try tmp.dir.access(io, "out/Main.bc", .{});
+    try tmp.dir.access(io, "out/Main.rhi", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main", .{}));
+
+    const out_exe = try std.fs.path.join(allocator, &.{ dir, "should-not-exist" });
+    defer allocator.free(out_exe);
+    const conflict = try runRhc(allocator, &.{ "-c", "-o", out_exe, main_path });
+    defer conflict.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, conflict.term);
+    try expectContains(conflict.stderr, "-o");
+    try expectContains(conflict.stderr, "-c");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "should-not-exist", .{}));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "probe.c", .data = "int main(void) { return 0; }\n" });
+    const c_path = try std.fs.path.join(allocator, &.{ dir, "probe.c" });
+    defer allocator.free(c_path);
+    const c_result = try runRhc(allocator, &.{ "-c", c_path });
+    defer c_result.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, c_result.term);
+    try expectContains(c_result.stderr, "Haskell");
+    try expectContains(c_result.stderr, "probe.c");
+}
+
+test "cli e2e: ghc compat rejects unsupported codegen flags" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"never\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out = try std.fs.path.join(allocator, &.{ dir, "never-built" });
+    defer allocator.free(out);
+
+    const result = try runRhc(allocator, &.{ "--make", "-fllvm", main_path, "-o", out });
+    defer result.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try expectContains(result.stderr, "unsupported codegen-changing flag");
+    try expectContains(result.stderr, "-fllvm");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-built", .{}));
+
+    const ext = try runRhc(allocator, &.{ "--make", "-XArrows", main_path });
+    defer ext.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, ext.term);
+    try expectContains(ext.stderr, "unsupported language extension");
+    try expectContains(ext.stderr, "-XArrows");
 }

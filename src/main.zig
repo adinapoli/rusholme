@@ -18,6 +18,14 @@
 //!   rhc pkg <subcommand>   Package management (list, describe, install, …)
 //!   rhc --help             Show this help message
 //!   rhc --version          Show version information
+//!
+//! GHC/Cabal-compatible invocation (#1029):
+//!   rhc --numeric-version | --info | --supported-languages | …
+//!   rhc [--make|-c] [GHC flags] <file.hs|Module> ... [-o <out>]
+//!                          Driver-style invocation mapped onto cmdBuild.
+//!                          -c (compile-only) emits per-module .bc/.rhi
+//!                          artifacts without linking; -o is rejected.
+//!   rhc @response-file     GHC/Cabal response files are expanded first.
 
 const std = @import("std");
 const Io = std.Io;
@@ -59,7 +67,7 @@ const htype_mod = rusholme.tc.htype;
 const color_mod = rusholme.cli.color;
 const highlight_mod = rusholme.cli.highlight;
 
-pub const VERSION = "0.1.0";
+pub const VERSION = rusholme.cli.ghc_compat.version;
 
 /// Shared user-facing message for tag-space exhaustion in every driver path.
 const tag_space_exhausted_msg = "rhc: tag space exhausted: program uses more tag discriminants than the RTS pointer-mask table supports (limit 0x4000 / 16384)\n";
@@ -165,6 +173,14 @@ fn getDefaultPackageDb() []const u8 {
     return @embedFile("default_package_db");
 }
 
+/// The GHC-compatible `--print-libdir` / `--info` LibDir value: the directory
+/// containing the baked-in package database (`<prefix>/lib/rhc-store` →
+/// `<prefix>/lib`).
+fn getGhcLibDir() []const u8 {
+    const default_db = getDefaultPackageDb();
+    return std.fs.path.dirname(default_db) orelse default_db;
+}
+
 /// Boot modules that the driver auto-prepends, in dependency order.
 ///
 /// Mirror the layered Prelude per `docs/plans/2026-06-13-ghc-internal-base-split.md`:
@@ -210,6 +226,9 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena_alloc);
     const user_args = if (args.len > 0) args[1..] else args;
+
+    // ── GHC/Cabal-compatible shell (#1029) ──────────────────────────────────
+    if (try tryGhcCompat(allocator, arena_alloc, io, user_args)) return;
 
     // ── Top-level: global flags + subcommand ─────────────────────────────────
     const top_params = comptime clap.parseParamsComptime(
@@ -520,6 +539,130 @@ pub fn main(init: std.process.Init) !void {
             return rusholme.packages.pkg_cmd.cmdPkg(allocator, io, it.args[it.index..]);
         },
     }
+}
+
+/// Whether a `rhc` invocation belongs to the GHC/Cabal-compatible driver
+/// shell instead of the native zig-clap subcommand parser (#1029).
+///
+/// Existing subcommands and the top-level help/version spellings stay on
+/// the zig-clap path; a lone `-v` remains the `--version` shorthand, while
+/// `-v0` / `-v --make` enter driver mode.
+fn shouldUseGhcCompatDriver(user_args: []const []const u8) bool {
+    if (user_args.len == 0) return false;
+    const first = user_args[0];
+    if (isSubcommandName(first)) return false;
+    if (std.mem.eql(u8, first, "-h") or
+        std.mem.eql(u8, first, "--help") or
+        std.mem.eql(u8, first, "--version")) return false;
+    if (std.mem.eql(u8, first, "-v") and user_args.len == 1) return false;
+    return true;
+}
+
+fn isSubcommandName(arg: []const u8) bool {
+    inline for (std.meta.fields(SubCommand)) |field| {
+        if (std.mem.eql(u8, arg, field.name)) return true;
+    }
+    return false;
+}
+
+/// Handle the GHC/Cabal-compatible CLI surface (#1029): query flags and
+/// driver-style invocations.  Returns `true` when the invocation was handled
+/// (including exiting on error); `false` leaves it to zig-clap.
+fn tryGhcCompat(
+    allocator: std.mem.Allocator,
+    arena_alloc: std.mem.Allocator,
+    io: Io,
+    user_args: []const []const u8,
+) !bool {
+    if (!shouldUseGhcCompatDriver(user_args)) return false;
+
+    const ghc_compat = rusholme.cli.ghc_compat;
+    const default_pkg_db = getDefaultPackageDb();
+    const query_ctx = ghc_compat.QueryContext{
+        .libdir = getGhcLibDir(),
+        .global_package_db = default_pkg_db,
+    };
+
+    if (try ghc_compat.handleQuery(arena_alloc, user_args, query_ctx)) |outcome| {
+        switch (outcome) {
+            .output => |text| try writeStdout(io, text),
+            .@"error" => |msg| {
+                try writeStderrLine(io, msg);
+                std.process.exit(1);
+            },
+        }
+        return true;
+    }
+
+    const expanded = try ghc_compat.expandResponseFiles(arena_alloc, io, user_args);
+    const expanded_args = switch (expanded) {
+        .ok => |args| args,
+        .@"error" => |msg| {
+            try writeStderrLine(io, msg);
+            std.process.exit(1);
+        },
+    };
+
+    const parsed = try ghc_compat.parseDriverArgs(arena_alloc, expanded_args);
+    const opts = switch (parsed) {
+        .ok => |o| o,
+        .@"error" => |msg| {
+            try writeStderrLine(io, msg);
+            std.process.exit(1);
+        },
+    };
+
+    const resolved = try ghc_compat.resolveInputs(arena_alloc, io, &opts);
+    const input_files = switch (resolved) {
+        .ok => |files| files,
+        .@"error" => |msg| {
+            try writeStderrLine(io, msg);
+            std.process.exit(1);
+        },
+    };
+
+    const out = opts.output orelse
+        std.fs.path.stem(std.fs.path.basename(input_files[0]));
+    const opt_level: rusholme.backend.llvm.OptLevel = switch (opts.opt_level) {
+        .O0 => .O0,
+        .O1 => .O1,
+        .O2 => .O2,
+    };
+    const artifact_dir = opts.obj_dir orelse opts.output_dir;
+    const no_link = opts.mode == .compile_only or opts.no_link;
+
+    try cmdBuild(
+        allocator,
+        io,
+        input_files,
+        out,
+        .native,
+        false,
+        opts.package_dbs,
+        opt_level,
+        .arena,
+        artifact_dir,
+        no_link,
+        false,
+    );
+    return true;
+}
+
+fn writeStdout(io: Io, text: []const u8) !void {
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_fw: File.Writer = .init(.stdout(), io, &stdout_buf);
+    const stdout = &stdout_fw.interface;
+    try stdout.writeAll(text);
+    try stdout.flush();
+}
+
+fn writeStderrLine(io: Io, msg: []const u8) !void {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
+    const stderr = &stderr_fw.interface;
+    try stderr.writeAll(msg);
+    if (msg.len == 0 or msg[msg.len - 1] != '\n') try stderr.writeByte('\n');
+    try stderr.flush();
 }
 
 /// Parse a Haskell source file and either pretty-print the AST or show errors.
@@ -2124,4 +2267,19 @@ test "simple test" {
     defer list.deinit(gpa);
     try list.append(gpa, 42);
     try std.testing.expectEqual(@as(i32, 42), list.pop());
+}
+
+test "shouldUseGhcCompatDriver routes GHC invocations and preserves clap paths" {
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"build"}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"parse"}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"--help"}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"-h"}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"--version"}));
+    try std.testing.expect(!shouldUseGhcCompatDriver(&.{"-v"}));
+    try std.testing.expect(shouldUseGhcCompatDriver(&.{"--numeric-version"}));
+    try std.testing.expect(shouldUseGhcCompatDriver(&.{"--make"}));
+    try std.testing.expect(shouldUseGhcCompatDriver(&.{"-package-env=-"}));
+    try std.testing.expect(shouldUseGhcCompatDriver(&.{ "-v", "--make", "Main.hs" }));
+    try std.testing.expect(shouldUseGhcCompatDriver(&.{ "-v0", "--make", "Main.hs" }));
 }
