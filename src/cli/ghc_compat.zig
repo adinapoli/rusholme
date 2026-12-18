@@ -13,14 +13,25 @@
 //!   flag set Cabal emits are parsed into `DriverOptions` and mapped to
 //!   `cmdBuild`.  Package-database stack flags (`-clear-package-db`,
 //!   `-global-package-db`, `-user-package-db`, `-package-db`,
-//!   `-no-user-package-db`) are applied sequentially in GHC order and resolved
-//!   for artifact lookup with the highest-precedence entry first (#1040).
+//!   `-no-user-package-db`, `-no-global-package-db`) are applied sequentially
+//!   in GHC order after seeding from `RHC_PACKAGE_PATH`, falling back to
+//!   `GHC_PACKAGE_PATH` (#1040, #1050).  Environment entries are top-to-bottom
+//!   specific database paths (first entry wins); a trailing separator appends
+//!   the default `[GlobalPackageDB]` below them.  POSIX splits on `:` and maps
+//!   empty components to `"."`; Windows splits on `;`, drops empty components
+//!   and strips paired surrounding quotes.  The resolved stack is searched for
+//!   artifact lookup with the highest-precedence entry first.
 //!   Package visibility and unit-id flags (`-hide-all-packages`, `-package`,
 //!   `-package-id`, `-this-unit-id`) are passed to `compile_env` and enforced
 //!   against descriptor-backed package metadata (#1032): hidden packages and
 //!   unexposed modules are rejected for home imports, and `-this-unit-id` is
 //!   validated/collision-checked and salted into home `.rhi` fingerprints.
-//!   `-c` is compile-only: it sets `--no-link`, emits per-module
+//!   Environment-derived paths are validated eagerly by the CLI; explicit
+//!   `-package-db` paths keep best-effort lookup-miss semantics (eager path
+//!   validation tracked in #1059:
+//!   https://github.com/adinapoli/rusholme/issues/1059), and
+//!   `-clear-package-db` clears both env-derived entries and their validation
+//!   metadata.  `-c` is compile-only: it sets `--no-link`, emits per-module
 //!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
 //!   not produce an executable, and rejects `-o`.
 //! - Unsupported codegen/link flags and `-X<Extension>` flags other than
@@ -31,14 +42,16 @@
 //! - package-DB stack flags control package-database artifact lookup and feed
 //!   descriptor-based visibility resolution; source-prepended boot modules
 //!   are still present even with an empty stack (including after
-//!   `-clear-package-db`), though home imports of hidden package-owned boot
-//!   modules are rejected by #1032.
+//!   `-clear-package-db`/`-no-global-package-db`), though home imports of
+//!   hidden package-owned boot modules are rejected by #1032.
 //! - CLI `-X` injection into `CompileEnv` and transitive `--make` import
 //!   chasing, tracked in: https://github.com/adinapoli/rusholme/issues/1033
 //! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
 //!   artifact exclusion, tracked in: https://github.com/adinapoli/rusholme/issues/1034
 //! - `-static`, `-w`/`-W*` enforcement and precise `-f*` flag classification,
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1035
+//! - eager validation and diagnostics for explicit `-package-db` paths (#1059),
+//!   tracked in: https://github.com/adinapoli/rusholme/issues/1059
 //! - CPP (`-I`, `-optP`) and C/asm/object inputs,
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1036
 //!
@@ -267,6 +280,7 @@ const show_options = [_][]const u8{
     "-hide-all-packages",
     "-this-unit-id",
     "-no-user-package-db",
+    "-no-global-package-db",
     "-outputdir",
     "-odir",
     "-hidir",
@@ -496,11 +510,22 @@ pub const Jobs = union(enum) {
     n: u32,
 };
 
+/// Environment inputs that seed the package-database stack (#1050).
+/// `RHC_PACKAGE_PATH` is RHC's native spelling and takes precedence over
+/// `GHC_PACKAGE_PATH` whenever it is present, including when set to empty.
+pub const DriverEnv = struct {
+    rhc_package_path: ?[]const u8 = null,
+    ghc_package_path: ?[]const u8 = null,
+};
+
 /// One entry in GHC's ordered package-database stack, low-to-high precedence
-/// (the last entry wins).  `-clear-package-db` empties the stack;
+/// (the last entry wins).  The default stack is `[global]`; environment seeding
+/// (`RHC_PACKAGE_PATH`, falling back to `GHC_PACKAGE_PATH`) replaces it with
+/// specific paths, or appends `[global]` below them for a trailing separator.
+/// `-clear-package-db` empties the stack and env metadata;
 /// `-global-package-db`, `-user-package-db` and `-package-db <path>` push
-/// entries; `-no-user-package-db` removes `user` entries present at that
-/// point.  Duplicates are preserved.
+/// entries; `-no-user-package-db` / `-no-global-package-db` remove matching
+/// entries present at that point.  Duplicates are preserved.
 pub const PackageDb = union(enum) {
     global,
     user,
@@ -510,12 +535,106 @@ pub const PackageDb = union(enum) {
 /// The parsed default stack: RHC's implicit global DB and no user DB.
 const default_package_db_stack = [_]PackageDb{.{ .global = {} }};
 
+pub const SeededPackageDbs = struct {
+    stack: []PackageDb,
+    env_paths: []const []const u8,
+    env_var: ?[]const u8,
+};
+
+/// Split a search-path value with `System.FilePath.splitSearchPath` semantics.
+/// POSIX keeps empty components as `"."`; Windows drops empty components and
+/// strips paired surrounding double quotes.
+pub fn splitSearchPath(allocator: Allocator, value: []const u8, is_windows: bool) error{OutOfMemory}![][]const u8 {
+    const separator: u8 = if (is_windows) ';' else ':';
+    var components: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer components.deinit(allocator);
+
+    var start: usize = 0;
+    while (true) {
+        const end = std.mem.indexOfScalarPos(u8, value, start, separator) orelse value.len;
+        const component = value[start..end];
+        if (is_windows) {
+            // Windows drops empty search-path components.
+            if (component.len != 0) {
+                if (component.len >= 2 and component[0] == '"' and component[component.len - 1] == '"') {
+                    try components.append(allocator, component[1 .. component.len - 1]);
+                } else {
+                    try components.append(allocator, component);
+                }
+            }
+        } else {
+            try components.append(allocator, if (component.len == 0) "." else component);
+        }
+        if (end == value.len) break;
+        start = end + 1;
+    }
+    return components.toOwnedSlice(allocator);
+}
+
+/// Seed the low-to-high package-database stack from the environment, matching
+/// GHC's `getUnitDbRefs` (#1050). `RHC_PACKAGE_PATH` wins over
+/// `GHC_PACKAGE_PATH` when present (even if empty). A trailing separator
+/// appends RHC's default `[GlobalPackageDB]` below the env entries; otherwise
+/// the env entries replace the default stack. Returned slices are owned by
+/// `allocator` (except the empty `env_paths` when no env var is set).
+pub fn seedPackageDbStack(allocator: Allocator, env: DriverEnv) error{OutOfMemory}!SeededPackageDbs {
+    return seedPackageDbStackForPlatform(allocator, env, builtin.os.tag == .windows);
+}
+
+fn seedPackageDbStackForPlatform(allocator: Allocator, env: DriverEnv, is_windows: bool) error{OutOfMemory}!SeededPackageDbs {
+    const Selection = struct {
+        value: []const u8,
+        var_name: []const u8,
+    };
+    const selection: ?Selection = if (env.rhc_package_path) |value|
+        .{ .value = value, .var_name = "RHC_PACKAGE_PATH" }
+    else if (env.ghc_package_path) |value|
+        .{ .value = value, .var_name = "GHC_PACKAGE_PATH" }
+    else
+        null;
+
+    const selected = selection orelse {
+        const stack = try allocator.alloc(PackageDb, 1);
+        stack[0] = .{ .global = {} };
+        return .{ .stack = stack, .env_paths = &.{}, .env_var = null };
+    };
+
+    const separator: u8 = if (is_windows) ';' else ':';
+    const has_trailing_separator = selected.value.len > 0 and selected.value[selected.value.len - 1] == separator;
+    const path_list = if (has_trailing_separator)
+        selected.value[0 .. selected.value.len - 1]
+    else
+        selected.value;
+    const env_paths = try splitSearchPath(allocator, path_list, is_windows);
+    errdefer allocator.free(env_paths);
+
+    var stack_len = env_paths.len;
+    if (has_trailing_separator) stack_len += 1;
+    const stack = try allocator.alloc(PackageDb, stack_len);
+    errdefer allocator.free(stack);
+
+    var out_idx: usize = 0;
+    if (has_trailing_separator) {
+        stack[out_idx] = .{ .global = {} };
+        out_idx += 1;
+    }
+    var i = env_paths.len;
+    while (i > 0) {
+        i -= 1;
+        stack[out_idx] = .{ .specific = env_paths[i] };
+        out_idx += 1;
+    }
+    return .{ .stack = stack, .env_paths = env_paths, .env_var = selected.var_name };
+}
+
 pub const DriverOptions = struct {
     mode: DriverMode = .make,
     output: ?[]const u8 = null,
     opt_level: DriverOptLevel = .O0,
     package_db_stack: []const PackageDb = &default_package_db_stack,
-    package_env_clear: bool = false, // `-package-env=-` tolerated as a clear marker
+    env_package_db_paths: []const []const u8 = &.{},
+    env_package_db_source: ?[]const u8 = null,
+    package_env_clear: bool = false,
     hide_all_packages: bool = false,
     packages: []const []const u8 = &.{},
     package_ids: []const []const u8 = &.{},
@@ -544,13 +663,15 @@ pub const ParseResult = union(enum) {
     @"error": []const u8,
 };
 
-pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{OutOfMemory}!ParseResult {
+pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: DriverEnv) error{OutOfMemory}!ParseResult {
     var opts = DriverOptions{};
 
+    const seeded = try seedPackageDbStack(allocator, env);
     var import_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     try import_paths.append(allocator, ".");
-    var package_db_stack: std.ArrayListUnmanaged(PackageDb) = .empty;
-    try package_db_stack.append(allocator, .{ .global = {} });
+    var package_db_stack: std.ArrayListUnmanaged(PackageDb) = .fromOwnedSlice(seeded.stack);
+    var env_package_db_paths: []const []const u8 = seeded.env_paths;
+    var env_package_db_source: ?[]const u8 = seeded.env_var;
     var packages: std.ArrayListUnmanaged([]const u8) = .empty;
     var package_ids: std.ArrayListUnmanaged([]const u8) = .empty;
     var include_dirs: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -618,6 +739,8 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
         }
         if (std.mem.eql(u8, arg, "-clear-package-db")) {
             package_db_stack.clearRetainingCapacity();
+            env_package_db_paths = &.{};
+            env_package_db_source = null;
             continue;
         }
         if (std.mem.eql(u8, arg, "-global-package-db")) {
@@ -633,6 +756,19 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
             for (package_db_stack.items) |entry| {
                 switch (entry) {
                     .user => continue,
+                    else => {},
+                }
+                package_db_stack.items[write] = entry;
+                write += 1;
+            }
+            package_db_stack.items.len = write;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-no-global-package-db")) {
+            var write: usize = 0;
+            for (package_db_stack.items) |entry| {
+                switch (entry) {
+                    .global => continue,
                     else => {},
                 }
                 package_db_stack.items[write] = entry;
@@ -792,6 +928,8 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
     if (inputs.items.len == 0) return failDriver(allocator, "rhc: no input files", .{});
 
     opts.package_db_stack = try package_db_stack.toOwnedSlice(allocator);
+    opts.env_package_db_paths = env_package_db_paths;
+    opts.env_package_db_source = env_package_db_source;
     opts.packages = try packages.toOwnedSlice(allocator);
     opts.package_ids = try package_ids.toOwnedSlice(allocator);
     opts.import_paths = try import_paths.toOwnedSlice(allocator);
@@ -1036,8 +1174,8 @@ fn expectExpandError(allocator: Allocator, io: Io, args: []const []const u8, nee
     }
 }
 
-fn expectParseOk(allocator: Allocator, args: []const []const u8) !DriverOptions {
-    switch (try parseDriverArgs(allocator, args)) {
+fn expectParseOkWithEnv(allocator: Allocator, args: []const []const u8, env: DriverEnv) !DriverOptions {
+    switch (try parseDriverArgs(allocator, args, env)) {
         .ok => |opts| return opts,
         .@"error" => |msg| {
             std.debug.print("unexpected parse error for {any}: {s}\n", .{ args, msg });
@@ -1046,8 +1184,12 @@ fn expectParseOk(allocator: Allocator, args: []const []const u8) !DriverOptions 
     }
 }
 
+fn expectParseOk(allocator: Allocator, args: []const []const u8) !DriverOptions {
+    return expectParseOkWithEnv(allocator, args, .{});
+}
+
 fn expectParseError(allocator: Allocator, args: []const []const u8, needles: []const []const u8) !void {
-    switch (try parseDriverArgs(allocator, args)) {
+    switch (try parseDriverArgs(allocator, args, .{})) {
         .ok => {
             std.debug.print("expected parse error for {any}\n", .{args});
             return error.TestUnexpectedResult;
@@ -1078,6 +1220,11 @@ fn expectResolveError(allocator: Allocator, io: Io, opts: *const DriverOptions, 
             }
         },
     }
+}
+
+fn freeSeededPackageDbs(allocator: Allocator, seeded: SeededPackageDbs) void {
+    allocator.free(seeded.stack);
+    allocator.free(seeded.env_paths);
 }
 
 fn expectQueryOutput(allocator: Allocator, args: []const []const u8, ctx: QueryContext, expected: []const u8) !void {
@@ -1444,6 +1591,260 @@ test "ghc_compat: parseDriverArgs handles package-db stack flags sequentially" {
 
     try expectParseError(alloc, &.{ "Main.hs", "-package-db" }, &.{"-package-db requires an argument"});
     try expectParseError(alloc, &.{ "Main.hs", "-package-db", "" }, &.{"-package-db requires a non-empty argument"});
+}
+
+test "ghc_compat: splitSearchPath matches POSIX PATH semantics" {
+    const cases = [_]struct { value: []const u8, expected: []const []const u8 }{
+        .{ .value = "", .expected = &.{"."} },
+        .{ .value = "a", .expected = &.{"a"} },
+        .{ .value = "a:b", .expected = &.{ "a", "b" } },
+        .{ .value = "a::b", .expected = &.{ "a", ".", "b" } },
+        .{ .value = "a:", .expected = &.{ "a", "." } },
+        .{ .value = ":", .expected = &.{ ".", "." } },
+        .{ .value = "/foo/bar:/baz", .expected = &.{ "/foo/bar", "/baz" } },
+    };
+    for (cases) |case| {
+        const paths = try splitSearchPath(testing.allocator, case.value, false);
+        defer testing.allocator.free(paths);
+        try expectStringsEqual(case.expected, paths);
+    }
+}
+
+test "ghc_compat: splitSearchPath matches Windows search-path semantics" {
+    const cases = [_]struct { value: []const u8, expected: []const []const u8 }{
+        .{ .value = "", .expected = &.{} },
+        .{ .value = ";", .expected = &.{} },
+        .{ .value = "a;", .expected = &.{"a"} },
+        .{ .value = "a;b", .expected = &.{ "a", "b" } },
+        .{ .value = "a;;b", .expected = &.{ "a", "b" } },
+        .{ .value = "a;\"b\";c", .expected = &.{ "a", "b", "c" } },
+        .{ .value = "\"C:\\Program Files\\GHC\";x", .expected = &.{ "C:\\Program Files\\GHC", "x" } },
+    };
+    for (cases) |case| {
+        const paths = try splitSearchPath(testing.allocator, case.value, true);
+        defer testing.allocator.free(paths);
+        try expectStringsEqual(case.expected, paths);
+    }
+}
+
+test "ghc_compat: seedPackageDbStack follows env precedence, ordering and trailing separators" {
+    const allocator = testing.allocator;
+
+    {
+        const seeded = try seedPackageDbStack(allocator, .{});
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{.{ .global = {} }};
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try testing.expectEqual(@as(usize, 0), seeded.env_paths.len);
+        try testing.expect(seeded.env_var == null);
+    }
+
+    {
+        const seeded = try seedPackageDbStack(allocator, .{ .ghc_package_path = "db" });
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{.{ .specific = "db" }};
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{"db"}, seeded.env_paths);
+        try testing.expectEqualStrings("GHC_PACKAGE_PATH", seeded.env_var.?);
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{ .rhc_package_path = "db1:db2" }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{
+            .{ .specific = "db2" },
+            .{ .specific = "db1" },
+        };
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{ "db1", "db2" }, seeded.env_paths);
+        try testing.expectEqualStrings("RHC_PACKAGE_PATH", seeded.env_var.?);
+        switch (try resolvePackageDbSearchPaths(allocator, seeded.stack, "/global", null)) {
+            .ok => |paths| {
+                defer allocator.free(paths);
+                try expectStringsEqual(&.{ "db1", "db2" }, paths);
+            },
+            .@"error" => return error.TestUnexpectedResult,
+        }
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{ .rhc_package_path = "db1:db2:" }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{
+            .{ .global = {} },
+            .{ .specific = "db2" },
+            .{ .specific = "db1" },
+        };
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{ "db1", "db2" }, seeded.env_paths);
+        switch (try resolvePackageDbSearchPaths(allocator, seeded.stack, "/global", null)) {
+            .ok => |paths| {
+                defer allocator.free(paths);
+                try expectStringsEqual(&.{ "db1", "db2", "/global" }, paths);
+            },
+            .@"error" => return error.TestUnexpectedResult,
+        }
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{ .rhc_package_path = "db1:" }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{
+            .{ .global = {} },
+            .{ .specific = "db1" },
+        };
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{ .rhc_package_path = "" }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{.{ .specific = "." }};
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{"."}, seeded.env_paths);
+        try testing.expectEqualStrings("RHC_PACKAGE_PATH", seeded.env_var.?);
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{
+            .rhc_package_path = "rhc-db",
+            .ghc_package_path = "ghc-db",
+        }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{.{ .specific = "rhc-db" }};
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try testing.expectEqualStrings("RHC_PACKAGE_PATH", seeded.env_var.?);
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{
+            .rhc_package_path = "",
+            .ghc_package_path = "ghc-db:other",
+        }, false);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{.{ .specific = "." }};
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{"."}, seeded.env_paths);
+        try testing.expectEqualStrings("RHC_PACKAGE_PATH", seeded.env_var.?);
+    }
+
+    {
+        const seeded = try seedPackageDbStackForPlatform(allocator, .{
+            .ghc_package_path = "a;;b;",
+        }, true);
+        defer freeSeededPackageDbs(allocator, seeded);
+        const expected_stack = [_]PackageDb{
+            .{ .global = {} },
+            .{ .specific = "b" },
+            .{ .specific = "a" },
+        };
+        try expectPackageDbStack(&expected_stack, seeded.stack);
+        try expectStringsEqual(&.{ "a", "b" }, seeded.env_paths);
+        try testing.expectEqualStrings("GHC_PACKAGE_PATH", seeded.env_var.?);
+    }
+}
+
+test "ghc_compat: parseDriverArgs seeds package path env and clears metadata" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const sep = if (builtin.os.tag == .windows) ";" else ":";
+
+    const env_value = try std.fmt.allocPrint(alloc, "db1{s}db2", .{sep});
+    const opts_with_env = try expectParseOkWithEnv(alloc, &.{"Main.hs"}, .{
+        .ghc_package_path = env_value,
+    });
+    const expected_stack = [_]PackageDb{
+        .{ .specific = "db2" },
+        .{ .specific = "db1" },
+    };
+    try expectPackageDbStack(&expected_stack, opts_with_env.package_db_stack);
+    try expectStringsEqual(&.{ "db1", "db2" }, opts_with_env.env_package_db_paths);
+    try testing.expectEqualStrings("GHC_PACKAGE_PATH", opts_with_env.env_package_db_source.?);
+
+    const cleared = try expectParseOkWithEnv(alloc, &.{
+        "-clear-package-db",
+        "-package-db",
+        "cli-db",
+        "Main.hs",
+    }, .{ .ghc_package_path = "bad-env-db" });
+    const cleared_expected = [_]PackageDb{.{ .specific = "cli-db" }};
+    try expectPackageDbStack(&cleared_expected, cleared.package_db_stack);
+    try testing.expectEqual(@as(usize, 0), cleared.env_package_db_paths.len);
+    try testing.expect(cleared.env_package_db_source == null);
+
+    const rhc_precedence = try expectParseOkWithEnv(alloc, &.{"Main.hs"}, .{
+        .rhc_package_path = "rhc-db",
+        .ghc_package_path = "ghc-db",
+    });
+    const rhc_expected = [_]PackageDb{.{ .specific = "rhc-db" }};
+    try expectPackageDbStack(&rhc_expected, rhc_precedence.package_db_stack);
+    try expectStringsEqual(&.{"rhc-db"}, rhc_precedence.env_package_db_paths);
+    try testing.expectEqualStrings("RHC_PACKAGE_PATH", rhc_precedence.env_package_db_source.?);
+
+    const empty_rhc = try expectParseOkWithEnv(alloc, &.{"Main.hs"}, .{
+        .rhc_package_path = "",
+        .ghc_package_path = "ghc-db",
+    });
+    try testing.expectEqualStrings("RHC_PACKAGE_PATH", empty_rhc.env_package_db_source.?);
+    if (builtin.os.tag == .windows) {
+        try testing.expectEqual(@as(usize, 0), empty_rhc.package_db_stack.len);
+        try testing.expectEqual(@as(usize, 0), empty_rhc.env_package_db_paths.len);
+    } else {
+        const empty_expected = [_]PackageDb{.{ .specific = "." }};
+        try expectPackageDbStack(&empty_expected, empty_rhc.package_db_stack);
+        try expectStringsEqual(&.{"."}, empty_rhc.env_package_db_paths);
+    }
+
+    const trailing_value = try std.fmt.allocPrint(alloc, "db1{s}", .{sep});
+    const trailing = try expectParseOkWithEnv(alloc, &.{ "-no-global-package-db", "Main.hs" }, .{
+        .ghc_package_path = trailing_value,
+    });
+    const trailing_expected = [_]PackageDb{.{ .specific = "db1" }};
+    try expectPackageDbStack(&trailing_expected, trailing.package_db_stack);
+    try expectStringsEqual(&.{"db1"}, trailing.env_package_db_paths);
+    try testing.expectEqualStrings("GHC_PACKAGE_PATH", trailing.env_package_db_source.?);
+
+    const no_user = try expectParseOkWithEnv(alloc, &.{
+        "-user-package-db",
+        "-no-user-package-db",
+        "Main.hs",
+    }, .{ .ghc_package_path = "db1" });
+    const no_user_expected = [_]PackageDb{.{ .specific = "db1" }};
+    try expectPackageDbStack(&no_user_expected, no_user.package_db_stack);
+}
+
+test "ghc_compat: parseDriverArgs handles -no-global-package-db sequentially" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const default_removed = try expectParseOk(alloc, &.{ "-no-global-package-db", "Main.hs" });
+    try expectPackageDbStack(&.{}, default_removed.package_db_stack);
+
+    const removed_readded = try expectParseOk(alloc, &.{
+        "-global-package-db",
+        "-global-package-db",
+        "-package-db",
+        "a",
+        "-no-global-package-db",
+        "-global-package-db",
+        "Main.hs",
+    });
+    const readded_expected = [_]PackageDb{
+        .{ .specific = "a" },
+        .{ .global = {} },
+    };
+    try expectPackageDbStack(&readded_expected, removed_readded.package_db_stack);
+
+    const clear_readd = try expectParseOk(alloc, &.{
+        "-clear-package-db",
+        "-no-global-package-db",
+        "-global-package-db",
+        "Main.hs",
+    });
+    const clear_expected = [_]PackageDb{.{ .global = {} }};
+    try expectPackageDbStack(&clear_expected, clear_readd.package_db_stack);
 }
 
 test "ghc_compat: resolvePackageDbSearchPaths reverses stack and maps entries" {
@@ -1833,6 +2234,7 @@ test "ghc_compat: handleQuery --show-options and -package-env=- tolerance" {
     try testing.expect(std.mem.indexOf(u8, output, "-global-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-user-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-no-user-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-no-global-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-c\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-XHaskell2010\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "--info\n") != null);
