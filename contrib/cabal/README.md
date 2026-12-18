@@ -7,8 +7,15 @@ the executable probe harness is `tests/cabal_probe_test.zig`
 (`zig build test-cabal-probe`, also run by `zig build test`).
 
 These patches teach Cabal to recognise `rhc` as a first-class compiler flavour
-(`compiler: rhc-0.1` in `cabal.project`), configure it through its query
-surface, and drive executable builds through the shared GHC build plumbing.
+(`compiler: rhc` in `cabal.project`, optionally with
+`with-compiler: <path>`), configure it through its query surface, and drive
+executable builds through the shared GHC build plumbing.
+
+`compiler:` is parsed as a `Flag CompilerFlavor` (with an EOF-required
+parser), so the project setting is `compiler: rhc`, **not**
+`compiler: rhc-0.1`. Cabal derives `CompilerId RHC 0.1.0` from
+`rhc --numeric-version`; only `CompilerId`'s own `Parsec`/`Pretty` instance
+accepts/produces the `rhc-0.1` identifier.
 
 ## Base tags and files
 
@@ -41,9 +48,66 @@ patch -p1 < /path/to/rusholme/contrib/cabal/rhc-flavour-3.14.patch
 patch --dry-run -p1 -d <pristine-cabal-tree> < contrib/cabal/rhc-flavour-3.16.patch
 ```
 
+## Validation
+
+Sub-step A of #1039 compile-validates both patches against pristine Cabal tag
+trees with GHC 9.12.2 and cabal-install 3.16.1.0 (offline, `-O0`), building
+both `Cabal-syntax` and `Cabal` libraries. The reproducible validator is
+`contrib/cabal/validate-patches.sh`:
+
+```bash
+# Validate both Cabal 3.14.1.0 and 3.16.1.0 (downloads tag tarballs)
+contrib/cabal/validate-patches.sh all
+
+# Validate one version offline from the cached hypha sources
+contrib/cabal/validate-patches.sh 3.16 --no-network
+
+# Keep the temporary work tree and build logs
+contrib/cabal/validate-patches.sh 3.14 --no-network --keep-work
+```
+
+The script resolves `GHC` and `CABAL` (defaults `ghc`, `cabal`) to executable
+paths and checks both plus `patch` up front (missing executables exit 2). The
+printed compiler banner comes from the resolved `GHC`, and the build is run as
+`cabal build --offline --with-compiler="<resolved GHC>" -O0
+-j${JOBS:-$(nproc)} all`, so the reported compiler is the one actually used.
+`--version` prints the script version.
+
+It materialises a pristine tree in a temporary workdir, runs
+`patch --dry-run -p1`, applies the patch, writes a `cabal.project` selecting
+`Cabal-syntax`/`Cabal` with `active-repositories: none`, builds, reports
+warnings in patched modules, and cleans up unless `--keep-work` is passed.
+Each fallible step (source materialisation, dry-run, apply, project file) is
+checked explicitly: a dry-run or apply failure prints the patch log and exits
+nonzero before any build, and missing `--no-network` sources stop immediately
+after the source error without attempting patch or build. On build failure it
+prints the tail of the build log and saves the full log to
+`$TMPDIR/cabal-rhc-validate-<version>.log`.
+
+With `--no-network` it copies the cached hypha sdists (`Cabal-<tag>` /
+`Cabal-syntax-<tag>` under `$HYPHA_SOURCE_DIR`, default
+`~/.cache/hypha/source`) into git layout, without modifying the cache.
+**Offline prerequisite:** the local cabal store must already contain Cabal's
+solver dependencies and build tools (notably `alex`). With a clean
+`HOME`/isolated `XDG_*` store, `cabal build --offline` fails dependency
+resolution with `unknown package: Cabal-syntax:alex:exe.alex`; populate the
+store once (online or with the normal `$HOME` store) before using
+`--no-network`.
+
+Validation result (2026-12-18): `validate-patches.sh all --no-network` passes
+for both versions. The patched modules compile without warnings introduced by
+the patches (3.16: zero source warnings; 3.14: only pre-existing upstream
+`-Wderiving-typeable` warnings from compiling Cabal 3.14 under GHC 9.12).
+The patches were regenerated from pristine git trees and re-checked with
+`patch --dry-run -p1` and byte-for-byte `cmp` of the applied tree. Full-
+package-shell golden tests (slice B), rebuilding `cabal-install` and an
+end-to-end `cabal build` (slice C), residual GHC-version guards (slice D),
+and a path-filtered CI job / upstream Cabal test suite (slice E) remain
+follow-ups under #1039.
+
 ## Hunk map
 
-Both patches touch the same ten files; 3.14 has fewer hunks in `Configure.hs`
+Both patches touch the same eleven files; 3.14 has fewer hunks in `Configure.hs`
 (only `configCompilerEx` exists there) and keeps its `HaskellSuite` dispatch.
 
 | File | Change |
@@ -57,6 +121,7 @@ Both patches touch the same ten files; 3.14 has fewer hunks in `Configure.hs`
 | `Cabal/src/Distribution/Simple/Program/GHC.hs` | Allow `RHC` in the `renderGhcOptions` flavour guard so GHC-style option rendering can be reused. |
 | `Cabal/src/Distribution/Simple/Compiler.hs` | `ghcSupported` accepts `RHC` (`--info` capability properties, not version-gated). |
 | `Cabal/src/Distribution/Simple/Build.hs` | `flavorToProgram RHC = Just rhcProgram`; `buildExe RHC` routes to `GHC.buildExe` (shared executable builder); `buildLib RHC` explicitly fails with `BuildingNotSupportedWithCompiler` (library builds deferred to #1041). |
+| `Cabal/src/Distribution/Simple/Setup/Config.hs` | Add `(Flag RHC, ([], ["rhc"]), "compile with RHC")` to `configureOptions`'s `choiceOpt`, so `commandShowOptions` and the Setup `configure` round-trip emit/accept `--rhc` instead of falling back to GHC. |
 | `Cabal/Cabal.cabal` | Register `Distribution.Simple.RHC` in `other-modules`. |
 
 `rhcImplInfo` lives once in `GHC.ImplInfo` and is re-exported from
@@ -68,12 +133,14 @@ the complementary polarity.
 
 ## Status
 
-- **Uncompiled design artifact.** Both patches were generated against pristine
-  tag checkouts and verified with `patch --dry-run -p1` and a real apply plus
-  byte-for-byte comparison against the edited trees. They have **not** been
-  compiled against Cabal or cabal-install; compiling/validating them against
-  real Cabal builds (with `-Wall`), wiring `cabal-install` and addressing the
-  residual GHC-version branches below are tracked in #1039.
+- **Compile-validated (sub-step A of #1039).** Both patches apply cleanly to
+  pristine tag checkouts (`patch --dry-run -p1` plus applied-tree `cmp`) and
+  build patched `Cabal-syntax` + `Cabal` libraries under GHC 9.12.2 /
+  cabal-install 3.16.1.0 with the validator above. They have **not** been
+  exercised by upstream Cabal unit tests or a rebuilt `cabal-install`; the
+  golden driver (B), `cabal-install` rebuild + e2e (C), residual
+  GHC-version guards (D) and CI/full test suite (E) remain follow-ups under
+  #1039.
 - Other Cabal modules with exhaustive `CompilerFlavor` cases (e.g.
   `Register.hs`, `Install.hs`, `Haddock.hs`, `PreProcess.hs`) either have
   wildcard fallbacks or belong to the deferred library/registration/repl paths;
@@ -84,7 +151,7 @@ the complementary polarity.
   smoke test independently of these patches, and self-skip only on the exact
   pre-#1029 clap diagnostic.
 - **Residual GHC-version branches** not covered by `rhcImplInfo` (tracked in
-  #1039): 3.16 `runGHCWithResponseFile` sees `compilerCompatVersion GHC =
+  #1039 slice D): 3.16 `runGHCWithResponseFile` sees `compilerCompatVersion GHC =
   Nothing` and disables response files (3.14 has no response-file path);
   `renderGhcOptions` still falls back to `-split-objs` (when enabled) and
   `-optc` for C++ options; `GHC/Build/Link.hs` still tests
@@ -125,10 +192,11 @@ end-to-end `cabal build` works yet.
   probe smoke passes `-package base` under `-hide-all-packages`. Duplicate
   version/flat-DB policy remains first-match (#1045), and unit-qualified
   interface identity/registration remains #1041.
-- **cabal-install and patch validation (#1039)**: only Cabal-the-library is
-  patched. Enabling `compiler: rhc-0.1` in `cabal-install` (compiler
-  selection/driver wiring), compiling the patches and adding end-to-end
-  `cabal build` coverage are follow-ups.
+- **cabal-install and end-to-end validation (#1039)**: only Cabal-the-library
+  is patched and compile-validated here. Rebuilding `cabal-install` with
+  `compiler: rhc` (compiler selection/driver wiring), the golden Cabal driver
+  (slice B), end-to-end `cabal build` coverage (slice C), residual guards
+  (slice D) and CI/full Cabal tests (slice E) are follow-ups.
 - **ROADMAP**: rows for follow-ups #1032 and #1038–#1041 still need to be
   added under Phase 4 (#658); that bookkeeping sync is a separate
   project-planning change.
