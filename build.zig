@@ -1,4 +1,6 @@
 const std = @import("std");
+const boot_packages = @import("src/packages/boot_packages.zig");
+const descriptor = @import("src/packages/descriptor.zig");
 
 // ═══════════════════════════════════════════════════════════════════════
 // LLVM-C Discovery
@@ -60,12 +62,82 @@ fn configureReplxx(b: *std.Build, mod: *std.Build.Module) void {
     mod.link_libcpp = true;
 }
 
+/// Remove legacy flat `.rhi`/`.bc` artifacts from the root of the boot store.
+///
+/// Pre-package-layout builds left artifacts directly in
+/// `<store>/<Module/Path>.rhi`; the current layout keeps them under
+/// `<store>/<pkg>-<version>/`.  Only regular files at the store root are
+/// deleted; package subdirectories are never touched.
+const CleanLegacyStoreStep = struct {
+    step: std.Build.Step,
+    store_path: []const u8,
+
+    fn create(owner: *std.Build, store_path: []const u8) *CleanLegacyStoreStep {
+        const self = owner.allocator.create(CleanLegacyStoreStep) catch @panic("OOM");
+        self.* = .{
+            .step = std.Build.Step.init(.{
+                .id = .custom,
+                .name = "clean legacy flat boot-store artifacts",
+                .owner = owner,
+                .makeFn = make,
+            }),
+            .store_path = owner.dupe(store_path),
+        };
+        return self;
+    }
+
+    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
+        const b = step.owner;
+        const io = b.graph.io;
+        const self: *CleanLegacyStoreStep = @fieldParentPtr("step", step);
+
+        var dir = std.Io.Dir.cwd().openDir(io, self.store_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return step.fail("cannot open boot store '{s}': {}", .{ self.store_path, err }),
+        };
+        defer dir.close(io);
+
+        // Collect names before deleting: mutating a directory while iterating
+        // it is not portable.
+        var legacy_names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (legacy_names.items) |name| options.gpa.free(name);
+            legacy_names.deinit(options.gpa);
+        }
+
+        var it = dir.iterate();
+        while (true) {
+            const entry = it.next(io) catch |err| {
+                return step.fail("cannot scan boot store '{s}': {}", .{ self.store_path, err });
+            } orelse break;
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".rhi") and
+                !std.mem.endsWith(u8, entry.name, ".bc")) continue;
+            const name = try options.gpa.dupe(u8, entry.name);
+            legacy_names.append(options.gpa, name) catch |err| {
+                options.gpa.free(name);
+                return err;
+            };
+        }
+
+        for (legacy_names.items) |name| {
+            dir.deleteFile(io, name) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return step.fail(
+                    "cannot remove legacy boot-store artifact '{s}/{s}': {}",
+                    .{ self.store_path, name, err },
+                ),
+            };
+        }
+    }
+};
+
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
 // executed by an external runner. The functions in `std.Build` implement a DSL
 // for defining build steps and express dependencies between them, allowing the
 // build runner to parallelize the build automatically (and the cache system to
-// know when a step doesn't need to be re-run).
+// know that a step doesn't need to be re-run).
 pub fn build(b: *std.Build) void {
     // Standard target options allow the person running `zig build` to choose
     // what target to build for. Here we do not override the defaults, which
@@ -94,6 +166,9 @@ pub fn build(b: *std.Build) void {
     // consume it without hard-coding the literal string.  Update this single
     // definition whenever the version changes.
     const compiler_version = "0.1.0";
+    if (comptime !std.mem.eql(u8, compiler_version, boot_packages.version)) {
+        @compileError("boot_packages.version must match build.zig compiler_version");
+    }
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", compiler_version);
 
@@ -592,6 +667,29 @@ pub fn build(b: *std.Build) void {
     };
     for (boot_source_installs) |s| b.getInstallStep().dependOn(&s.step);
 
+    // ── Boot-package descriptors ───────────────────────────────────────────
+    // One `<pkg>-<version>/<pkg>-<version>.rhc-pkg` per boot package,
+    // generated from the shared manifest. Installed alongside the compiled
+    // `.rhi`/`.bc` artifacts so the store forms a descriptor-bearing package
+    // layout rather than a flat artifact directory.
+    const descriptor_wf = b.addWriteFiles();
+    var descriptor_installs: [boot_packages.packages.len]*std.Build.Step.InstallFile = undefined;
+    for (boot_packages.packages, 0..) |pkg, i| {
+        const desc = descriptor.PackageDescriptor{
+            .name = pkg.name,
+            .version = pkg.version,
+            .exposed_modules = pkg.exposed_modules,
+            .depends = pkg.depends,
+        };
+        const content = descriptor.format(desc, b.allocator) catch
+            @panic("failed to format boot package descriptor");
+        const dir_name = b.fmt("{s}-{s}", .{ pkg.name, pkg.version });
+        const file_name = b.fmt("{s}.rhc-pkg", .{dir_name});
+        const desc_file = descriptor_wf.add(file_name, content);
+        const dest = b.fmt("lib/rhc-store/{s}/{s}", .{ dir_name, file_name });
+        descriptor_installs[i] = b.addInstallFile(desc_file, dest);
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // Stage-2 boot-package bootstrap
     // ═══════════════════════════════════════════════════════════════════════
@@ -601,25 +699,31 @@ pub fn build(b: *std.Build) void {
     //
     // A single `rhc build --no-link --artifact-dir <store> lib/Prelude.hs`
     // invocation pulls in every boot module via the source-prepend, so all
-    // seven artifacts (RHC.Prim, Data.Function, GHC.Base, Data.{List,Maybe,
-    // Either}, Prelude) land in the store from one run.
+    // eleven modules (RHC.Prim, GHC.Base, the nine base modules, and
+    // Prelude) land under their `<pkg>-<version>/` package directories from
+    // one run.
     //
     // Subsequent `rhc build` invocations on user code see the populated
     // store via the baked-in `default_package_db` path (#837 deliverable 2).
     // The boot-module source-prepend remains the source of truth for
     // codegen until per-module .bc link integration lands (PR-C).
+    // Migrate pre-package-layout stores by removing stale flat `.rhi`/`.bc`
+    // files at the store root before the bootstrap writes package subdirs.
+    const clean_legacy_store = CleanLegacyStoreStep.create(b, default_pkg_db_option);
+
     const bootstrap_run = b.addRunArtifact(exe);
     bootstrap_run.addArgs(&.{ "build", "--no-link", "--artifact-dir" });
     bootstrap_run.addArg(default_pkg_db_option);
+    bootstrap_run.step.dependOn(&clean_legacy_store.step);
     // rhc auto-prepends every other boot module via its baked-in paths;
     // passing Prelude as the positional triggers the whole layered
     // compile.  We use the install-dir path (not the source tree) so
     // it matches the binary's baked-in `prelude_path` and reads from
     // the same files rhc would at user-`rhc build` time.
     bootstrap_run.addArg(prelude_path_option);
-    // The bootstrap depends on the boot-source install steps but NOT on
-    // the full install step — `b.getInstallStep()` will depend on the
-    // bootstrap below, and a cycle would arise if it pointed back.
+    // The bootstrap depends on the boot-source and descriptor install steps
+    // but NOT on the full install step — `b.getInstallStep()` will depend on
+    // the bootstrap below, and a cycle would arise if it pointed back.
     for (boot_source_installs) |s| bootstrap_run.step.dependOn(&s.step);
     // Cache relationship (#920).  This step declares no output arguments, so
     // `Step.Run` infers that it has side effects and re-runs on *every*
@@ -652,6 +756,11 @@ pub fn build(b: *std.Build) void {
     );
     bootstrap_step.dependOn(&bootstrap_run.step);
     b.getInstallStep().dependOn(&bootstrap_run.step);
+    for (descriptor_installs) |install| {
+        bootstrap_run.step.dependOn(&install.step);
+        bootstrap_step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+    }
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -930,6 +1039,23 @@ pub fn build(b: *std.Build) void {
     const run_cabal_probe_tests = b.addRunArtifact(cabal_probe_tests);
     // The installed binary is external to the run step's cache key; always run.
     run_cabal_probe_tests.has_side_effects = true;
+    // Boot-store layout tests — inspect the installed `zig-out/lib/rhc-store`
+    // package descriptors and artifacts produced by the bootstrap step.
+    const boot_store_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/boot_store_test.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "rusholme", .module = mod }},
+    });
+    const boot_store_tests = b.addTest(.{
+        .name = "boot-store-tests",
+        .root_module = boot_store_test_module,
+        .filters = test_filters,
+    });
+    boot_store_tests.step.dependOn(b.getInstallStep());
+    const run_boot_store_tests = b.addRunArtifact(boot_store_tests);
+    // The suite reads the installed store as a subprocess-visible input that
+    // is not part of the test binary's cache key, so it must not be cached.
+    run_boot_store_tests.has_side_effects = true;
 
     // Every suite gets its own `test-<name>` step so a change can be checked
     // against the suites it touches without paying for the whole run; `test`
@@ -954,6 +1080,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "wasm-e2e", .description = "Run the WASM REPL end-to-end tests", .run = run_wasm_e2e_tests },
         .{ .name = "pkg-cmd", .description = "Run the rhc-pkg command tests", .run = run_pkg_cmd_tests },
         .{ .name = "cabal-probe", .description = "Run the Cabal compiler-probe harness against rhc", .run = run_cabal_probe_tests },
+        .{ .name = "boot-store", .description = "Run the boot-store layout and descriptor tests", .run = run_boot_store_tests },
     };
 
     const test_step = b.step("test", "Run all test suites");

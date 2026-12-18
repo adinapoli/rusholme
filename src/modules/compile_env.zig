@@ -929,13 +929,14 @@ pub fn compileProgram(
         //     the cache (e.g. via the baked-in `default_package_db`).
         const prelude_in_source = env.parsed_modules.contains("Prelude");
         const prelude_in_db = blk: {
+            const rel = try moduleNameToRhiRelPath(alloc, "Prelude");
+            defer alloc.free(rel);
             for (package_dbs) |db| {
-                const rel = moduleNameToRhiRelPath(alloc, "Prelude") catch break :blk false;
-                defer alloc.free(rel);
-                const abs = std.fs.path.join(alloc, &.{ db, rel }) catch break :blk false;
-                defer alloc.free(abs);
-                std.Io.Dir.access(.cwd(), io, abs, .{}) catch continue;
-                break :blk true;
+                const rhi = try findRhiInDb(alloc, io, db, rel);
+                if (rhi) |path| {
+                    alloc.free(path);
+                    break :blk true;
+                }
             }
             break :blk false;
         };
@@ -1229,27 +1230,107 @@ fn moduleNameToRhiRelPath(
     return std.fmt.allocPrint(alloc, "{s}.rhi", .{with_sep});
 }
 
-/// Search `package_dbs` (in order) for a pre-built `.rhi` for `module_name`.
-///
-/// The search path for each database entry is:
-///   `<db>/<module_name_with_slashes>.rhi`
-///
-/// Returns the deserialized `ModIface` for the first matching file, or
-/// `null` if no package-db contains a file for this module.  Parse errors
-/// and I/O failures are silently treated as misses.
-///
-/// No fingerprint validation is performed — package-db interfaces are
-/// pre-built and assumed stable.
+/// True if a direct child directory of `dir_path` contains a `.rhc-pkg`
+/// descriptor, i.e. `dir_path` is a package-layout database.
+fn hasPackageDescriptor(io: std.Io, dir_path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, ".rhc-pkg")) return true;
+    }
+    return false;
+}
+
+fn dbHasPackageLayout(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    db: []const u8,
+) std.mem.Allocator.Error!bool {
+    var dir = std.Io.Dir.cwd().openDir(io, db, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (entry.kind != .directory) continue;
+        const sub_path = try std.fs.path.join(alloc, &.{ db, entry.name });
+        defer alloc.free(sub_path);
+        if (hasPackageDescriptor(io, sub_path)) return true;
+    }
+    return false;
+}
+
+fn pathExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.access(.cwd(), io, path, .{}) catch return false;
+    return true;
+}
+
+/// Locate `<rel>` inside `db`, returning an allocated path to the `.rhi` file
+/// or `null` when absent.  The returned path is joined with `db` (so it stays
+/// relative when `db` is relative).  In package layout the lookup searches only
+/// descriptor-bearing package directories; otherwise it uses the legacy flat
+/// path.
+fn findRhiInDb(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    db: []const u8,
+    rel: []const u8,
+) std.mem.Allocator.Error!?[]u8 {
+    if (try dbHasPackageLayout(alloc, io, db)) {
+        var dir = std.Io.Dir.cwd().openDir(io, db, .{ .iterate = true }) catch return null;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch return null) |entry| {
+            if (entry.kind != .directory) continue;
+            const pkg_dir = try std.fs.path.join(alloc, &.{ db, entry.name });
+            defer alloc.free(pkg_dir);
+            if (!hasPackageDescriptor(io, pkg_dir)) continue;
+            const candidate = try std.fs.path.join(alloc, &.{ pkg_dir, rel });
+            if (!pathExists(io, candidate)) {
+                alloc.free(candidate);
+                continue;
+            }
+            return candidate;
+        }
+        return null;
+    }
+
+    const flat = try std.fs.path.join(alloc, &.{ db, rel });
+    if (!pathExists(io, flat)) {
+        alloc.free(flat);
+        return null;
+    }
+    return flat;
+}
+
 /// Recursively walk `<db_root>` for every `*.rhi` and register each
 /// matching interface (plus sibling `.bc`) into `env`.  Errors on
 /// individual files are swallowed and counted as misses so that a
 /// stale or partial store doesn't abort compilation.
+///
+/// In package layout only descriptor-bearing package directories are walked,
+/// so stale root-level flat `.rhi` files cannot be preloaded.
+/// Eager preloading of every interface is replaced by demand-driven
+/// `ModIface` imports in https://github.com/adinapoli/rusholme/issues/1044.
 fn preloadPackageDb(
     alloc: std.mem.Allocator,
     io: std.Io,
     env: *CompileEnv,
     db_root: []const u8,
 ) !void {
+    if (try dbHasPackageLayout(alloc, io, db_root)) {
+        var dir = std.Io.Dir.cwd().openDir(io, db_root, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const pkg_path = try std.fs.path.join(alloc, &.{ db_root, entry.name });
+            defer alloc.free(pkg_path);
+            if (!hasPackageDescriptor(io, pkg_path)) continue;
+            try preloadPackageDbDir(alloc, io, env, pkg_path, "");
+        }
+        return;
+    }
     try preloadPackageDbDir(alloc, io, env, db_root, "");
 }
 
@@ -1281,7 +1362,9 @@ fn preloadPackageDbDir(
             .directory => try preloadPackageDbDir(alloc, io, env, db_root, child_rel),
             .file => {
                 if (!std.mem.endsWith(u8, child_rel, ".rhi")) continue;
-                try preloadSingleRhi(alloc, io, env, db_root, child_rel);
+                const abs = try std.fs.path.join(alloc, &.{ db_root, child_rel });
+                defer alloc.free(abs);
+                try preloadSingleRhi(alloc, io, env, abs);
             },
             else => {},
         }
@@ -1292,32 +1375,24 @@ fn preloadSingleRhi(
     alloc: std.mem.Allocator,
     io: std.Io,
     env: *CompileEnv,
-    db_root: []const u8,
-    rhi_rel: []const u8,
+    rhi_path: []const u8,
 ) !void {
-    // `rhi_rel` is e.g. "GHC/Base.rhi".  Derive module name "GHC.Base".
-    const sep = std.fs.path.sep;
-    const stem_len = rhi_rel.len - ".rhi".len;
-    const mod_name = try alloc.alloc(u8, stem_len);
-    defer alloc.free(mod_name);
-    for (rhi_rel[0..stem_len], 0..) |c, i| {
-        mod_name[i] = if (c == sep) '.' else c;
-    }
-    if (env.ifaces.contains(mod_name)) return; // already registered
-
-    const abs = try std.fs.path.join(alloc, &.{ db_root, rhi_rel });
-    defer alloc.free(abs);
-
     const data = std.Io.Dir.readFileAlloc(
         .cwd(),
         io,
-        abs,
+        rhi_path,
         alloc,
         .limited(16 * 1024 * 1024),
     ) catch return;
     defer alloc.free(data);
     const iface = mod_iface.readRhi(alloc, data) catch return;
     if (iface.format_version != mod_iface.rhi_format_version) return;
+
+    // Key by the interface's declared module name rather than deriving one
+    // from the path: package-layout paths carry a `<pkg>-<version>/` prefix
+    // that is not part of the module name.
+    const mod_name = iface.module_name;
+    if (env.ifaces.contains(mod_name)) return; // already registered
 
     // NOTE: deliberately do NOT advance `env.u_supply.next` here.  The
     // topo-time package-db branch in `compileProgram` already does that
@@ -1335,14 +1410,13 @@ fn preloadSingleRhi(
     const empty_core = CoreProgram{ .data_decls = &.{}, .binds = &.{} };
     try env.register(mod_name, iface, empty_core);
 
-    // Probe sibling .bc.
-    const bc_rel = try std.fmt.allocPrint(alloc, "{s}.bc", .{rhi_rel[0..stem_len]});
-    defer alloc.free(bc_rel);
-    const bc_abs = try std.fs.path.join(alloc, &.{ db_root, bc_rel });
-    std.Io.Dir.access(.cwd(), io, bc_abs, .{}) catch {
+    // Probe sibling .bc in the same directory / package tree.
+    const stem_len = rhi_path.len - ".rhi".len;
+    const bc_abs = try std.fmt.allocPrint(alloc, "{s}.bc", .{rhi_path[0..stem_len]});
+    if (!pathExists(io, bc_abs)) {
         alloc.free(bc_abs);
         return;
-    };
+    }
     try env.cached_bc_paths.put(alloc, try alloc.dupe(u8, mod_name), bc_abs);
 }
 
@@ -1356,6 +1430,23 @@ pub const PkgDbHit = struct {
     bc_path: ?[]const u8 = null,
 };
 
+/// Search `package_dbs` (in order) for a pre-built `.rhi` for `module_name`.
+///
+/// Both layouts are supported:
+///
+/// - Package layout (`<db>/<pkg>-<version>/...`): detected when any direct
+///   subdirectory of `db` contains a `.rhc-pkg` descriptor.  Only
+///   descriptor-bearing package directories are searched; stale flat artifacts
+///   at the database root are ignored.
+/// - Legacy flat layout: `<db>/<Module/Path>.rhi`.
+///
+/// Returns the first match as `PkgDbHit` (deserialized `ModIface` plus the
+/// sibling `.bc` path when present), or `null` if no package-db contains a
+/// file for this module.  Parse errors and I/O failures are silently treated
+/// as misses.
+///
+/// No fingerprint validation is performed — package-db interfaces are
+/// pre-built and assumed stable.
 fn tryLoadFromPackageDbs(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -1368,13 +1459,13 @@ fn tryLoadFromPackageDbs(
     defer alloc.free(rel);
 
     for (package_dbs) |db| {
-        const abs = try std.fs.path.join(alloc, &.{ db, rel });
-        defer alloc.free(abs);
+        const rhi_abs = (try findRhiInDb(alloc, io, db, rel)) orelse continue;
+        defer alloc.free(rhi_abs);
 
         const data = std.Io.Dir.readFileAlloc(
             .cwd(),
             io,
-            abs,
+            rhi_abs,
             alloc,
             .limited(16 * 1024 * 1024),
         ) catch |err| switch (err) {
@@ -1392,23 +1483,15 @@ fn tryLoadFromPackageDbs(
         // do not silently corrupt the compilation session.
         if (iface.format_version != mod_iface.rhi_format_version) continue;
 
-        // Probe for a sibling `<module>.bc` so the downstream link step
-        // can pull the cached module's code in instead of having to
-        // re-source-compile it.  The probe is non-fatal: a missing .bc
-        // just means we still skip the frontend but the caller must
-        // arrange code elsewhere (typically: keep source-prepending the
+        // Probe for a sibling `<module>.bc` next to the `.rhi` so the
+        // downstream link step can pull the cached module's code in instead
+        // of having to re-source-compile it.  The probe is non-fatal: a
+        // missing .bc just means we still skip the frontend but the caller
+        // must arrange code elsewhere (typically: keep source-prepending the
         // boot modules until the store is fully populated).
-        const stem_len = rel.len - ".rhi".len;
-        const bc_rel = try std.fmt.allocPrint(alloc, "{s}.bc", .{rel[0..stem_len]});
-        defer alloc.free(bc_rel);
-        const bc_abs = try std.fs.path.join(alloc, &.{ db, bc_rel });
-        const bc_exists = blk: {
-            std.Io.Dir.access(.cwd(), io, bc_abs, .{}) catch {
-                break :blk false;
-            };
-            break :blk true;
-        };
-        if (!bc_exists) {
+        const stem_len = rhi_abs.len - ".rhi".len;
+        const bc_abs = try std.fmt.allocPrint(alloc, "{s}.bc", .{rhi_abs[0..stem_len]});
+        if (!pathExists(io, bc_abs)) {
             alloc.free(bc_abs);
             return .{ .iface = iface, .bc_path = null };
         }
@@ -2444,6 +2527,165 @@ fn writeFakeRhi(
         defer bc_file.close(io);
         try bc_file.writeStreamingAll(io, bc);
     }
+}
+
+fn writePackageDescriptor(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    pkg_dir: []const u8,
+    pkg_name: []const u8,
+    pkg_version: []const u8,
+) !void {
+    const desc_rel = try std.fmt.allocPrint(alloc, "{s}-{s}.rhc-pkg", .{ pkg_name, pkg_version });
+    defer alloc.free(desc_rel);
+    const rel = try std.fs.path.join(alloc, &.{ pkg_dir, desc_rel });
+    defer alloc.free(rel);
+    try dir.createDirPath(io, pkg_dir);
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(dir, io, ".", alloc);
+    defer alloc.free(tmp_root);
+    const abs = try std.fs.path.join(alloc, &.{ tmp_root, rel });
+    defer alloc.free(abs);
+    const content = try std.fmt.allocPrint(alloc, "name = \"{s}\"\nversion = \"{s}\"\n", .{ pkg_name, pkg_version });
+    defer alloc.free(content);
+    const file = try std.Io.Dir.createFile(.cwd(), io, abs, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
+}
+
+test "tryLoadFromPackageDbs: package layout finds nested rhi and sibling bc" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    const sep = std.fs.path.sep;
+
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    const rel = try std.fmt.allocPrint(alloc, "base-0.1.0{c}Data{c}Maybe.rhi", .{ sep, sep });
+    try writeFakeRhi(alloc, io, tmp.dir, rel, "Data.Maybe", 444, "pkg-bc");
+
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    const hit = (try tryLoadFromPackageDbs(alloc, io, "Data.Maybe", &.{tmp_root})) orelse
+        return error.TestUnexpectedResult;
+
+    try testing.expectEqualStrings("Data.Maybe", hit.iface.module_name);
+    try testing.expectEqual(@as(u64, 444), hit.iface.values[0].unique);
+    const bc_path = hit.bc_path orelse return error.TestUnexpectedResult;
+    const expected_bc = try std.fs.path.join(alloc, &.{ tmp_root, "base-0.1.0", "Data", "Maybe.bc" });
+    try testing.expectEqualStrings(expected_bc, bc_path);
+}
+
+test "tryLoadFromPackageDbs: package layout ignores stale root-level flat files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    const sep = std.fs.path.sep;
+
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    const pkg_rel = try std.fmt.allocPrint(alloc, "base-0.1.0{c}BaseLib.rhi", .{sep});
+    try writeFakeRhi(alloc, io, tmp.dir, pkg_rel, "BaseLib", 222, "pkg-bc");
+    try writeFakeRhi(alloc, io, tmp.dir, "BaseLib.rhi", "BaseLib", 111, "stale-bc");
+    try writeFakeRhi(alloc, io, tmp.dir, "StaleOnly.rhi", "StaleOnly", 333, "stale-bc");
+
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    const hit = (try tryLoadFromPackageDbs(alloc, io, "BaseLib", &.{tmp_root})) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 222), hit.iface.values[0].unique);
+
+    const stale = try tryLoadFromPackageDbs(alloc, io, "StaleOnly", &.{tmp_root});
+    try testing.expect(stale == null);
+
+    var env = CompileEnv.init(alloc);
+    defer env.deinit();
+    try preloadPackageDb(alloc, io, &env, tmp_root);
+    try testing.expect(env.ifaces.contains("BaseLib"));
+    try testing.expect(!env.ifaces.contains("StaleOnly"));
+    try testing.expectEqual(@as(u64, 222), env.ifaces.get("BaseLib").?.values[0].unique);
+    const cached_bc = env.cached_bc_paths.get("BaseLib") orelse return error.TestUnexpectedResult;
+    const expected_bc = try std.fs.path.join(alloc, &.{ tmp_root, "base-0.1.0", "BaseLib.bc" });
+    try testing.expectEqualStrings(expected_bc, cached_bc);
+}
+
+test "preloadPackageDb: package layout keys interfaces by iface.module_name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    const sep = std.fs.path.sep;
+
+    try writePackageDescriptor(alloc, io, tmp.dir, "rhc-prim-0.1.0", "rhc-prim", "0.1.0");
+    const rel = try std.fmt.allocPrint(alloc, "rhc-prim-0.1.0{c}RHC{c}Prim.rhi", .{ sep, sep });
+    try writeFakeRhi(alloc, io, tmp.dir, rel, "RHC.Prim", 1234, "prim-bc");
+
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    var env = CompileEnv.init(alloc);
+    defer env.deinit();
+    try preloadPackageDb(alloc, io, &env, tmp_root);
+
+    try testing.expect(env.ifaces.contains("RHC.Prim"));
+    try testing.expect(!env.ifaces.contains("rhc-prim-0.1.0.RHC.Prim"));
+    try testing.expectEqual(@as(usize, 1), env.cached_bc_paths.count());
+    const cached_bc = env.cached_bc_paths.get("RHC.Prim") orelse return error.TestUnexpectedResult;
+    const expected_bc = try std.fs.path.join(alloc, &.{ tmp_root, "rhc-prim-0.1.0", "RHC", "Prim.bc" });
+    try testing.expectEqualStrings(expected_bc, cached_bc);
+}
+
+test "compileProgram: implicit Prelude detected in package-layout db" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude (preludeAnswer) where
+        \\preludeAnswer :: Char
+        \\preludeAnswer = 'x'
+        \\
+    ;
+    const prelude_iface: mod_iface.ModIface = blk: {
+        var r = try compileProgram(alloc, io, &.{.{
+            .module_name = "Prelude",
+            .source = prelude_src,
+            .file_id = 1,
+        }}, &.{});
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("Prelude").?;
+    };
+
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    try tmp.dir.createDirPath(io, "base-0.1.0");
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    const rhi_path = try std.fs.path.join(alloc, &.{ tmp_root, "base-0.1.0", "Prelude.rhi" });
+    try mod_iface.writeRhiToDisk(alloc, io, rhi_path, prelude_iface);
+
+    const main_src =
+        \\module UsesImplicit where
+        \\answer :: Char
+        \\answer = preludeAnswer
+        \\
+    ;
+    var r2 = try compileProgram(alloc, io, &.{.{
+        .module_name = "UsesImplicit",
+        .source = main_src,
+        .file_id = 2,
+    }}, &.{tmp_root});
+    defer r2.env.deinit();
+
+    try testing.expect(!r2.result.had_errors);
+    const parsed = r2.env.parsed_modules.get("UsesImplicit") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(mentionsPrelude(parsed.imports));
 }
 
 test "preloadPackageDb: registers nested .rhi as cached iface" {
