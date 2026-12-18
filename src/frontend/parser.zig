@@ -632,8 +632,9 @@ pub const Parser = struct {
 
     /// Parse a single `{-# LANGUAGE Ext1, Ext2 ... #-}` pragma.
     ///
-    /// Returns an EnumSet with the recognised extensions. Emits a warning
-    /// diagnostic (with span) for each unrecognised extension name.
+    /// Returns an EnumSet with the recognised extensions. `CPP` emits an
+    /// error diagnostic (with span) because rhc does not run a C preprocessor;
+    /// any other unrecognised extension name emits a warning diagnostic.
     /// If the pragma is not a LANGUAGE pragma, returns an empty set and
     /// consumes the pragma without interpreting it.
     fn parseLangPragma(self: *Parser) ParseError!std.EnumSet(ast_mod.LanguageExtension) {
@@ -667,7 +668,16 @@ pub const Parser = struct {
                 };
 
                 // Map extension name to enum
-                if (std.meta.stringToEnum(ast_mod.LanguageExtension, ext_name)) |ext| {
+                if (std.mem.eql(u8, ext_name, "CPP")) {
+                    // CPP requests a preprocessing pass before lexing, which
+                    // rhc deliberately does not implement (#1036). Reject it
+                    // explicitly instead of treating it as a harmless
+                    // unrecognised extension.
+                    try self.emitErrorMsg(
+                        ext_tok.span,
+                        "CPP preprocessing is not supported: rhc does not run a C preprocessor",
+                    );
+                } else if (std.meta.stringToEnum(ast_mod.LanguageExtension, ext_name)) |ext| {
                     extensions.insert(ext);
                 } else {
                     // Unrecognised extension — emit warning
@@ -6000,6 +6010,27 @@ test "record: pattern with field punning" {
 
 // ── LANGUAGE Pragma Tests ────────────────────────────────────────────────────
 
+const LangPragmaTestResult = struct {
+    module: ast_mod.Module,
+    diags: DiagnosticCollector,
+};
+
+/// Parse a test module while exposing the collector so tests can assert on the
+/// structured diagnostics emitted by LANGUAGE pragmas. Callers pass an arena
+/// allocator; parser and layout state is intentionally left to arena cleanup.
+fn parseTestModuleWithDiags(allocator: std.mem.Allocator, source: []const u8) !LangPragmaTestResult {
+    var lexer = Lexer.init(allocator, source, 1);
+    var layout = LayoutProcessor.init(allocator, &lexer);
+    var diags = DiagnosticCollector.init();
+    layout.setDiagnostics(&diags);
+    var parser = Parser.init(allocator, &layout, &diags) catch |err| switch (err) {
+        error.OutOfMemory => @panic("OOM in parseTestModuleWithDiags"),
+        error.UnexpectedToken, error.UnexpectedEOF, error.InvalidSyntax => @panic("parse error in parseTestModuleWithDiags"),
+    };
+    const module = try parser.parseModule();
+    return .{ .module = module, .diags = diags };
+}
+
 test "parseLangPragma: known extension populates EnumSet" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -6101,6 +6132,89 @@ test "ParseOptions: default NoImplicitPrelude recorded without pragma" {
     , .{ .default_extensions = defaults });
     try std.testing.expect(mod.language_extensions.contains(.NoImplicitPrelude));
     try std.testing.expectEqual(@as(usize, 1), mod.language_extensions.count());
+}
+
+test "parseLangPragma: CPP emits structured error at extension token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const result = try parseTestModuleWithDiags(arena.allocator(),
+        "{-# LANGUAGE CPP #-}\nx = 1\n",
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), result.module.declarations.len);
+    try std.testing.expectEqual(@as(usize, 0), result.module.language_extensions.count());
+    try std.testing.expect(result.diags.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), result.diags.diagnostics.items.len);
+
+    const diag = result.diags.diagnostics.items[0];
+    try std.testing.expectEqual(diag_mod.Severity.@"error", diag.severity);
+    try std.testing.expectEqual(diag_mod.DiagnosticCode.parse_error, diag.code);
+    try std.testing.expectEqualStrings(
+        "CPP preprocessing is not supported: rhc does not run a C preprocessor",
+        diag.message,
+    );
+    try std.testing.expectEqual(@as(u32, 1), diag.span.start.file_id);
+    try std.testing.expectEqual(@as(u32, 1), diag.span.start.line);
+    try std.testing.expectEqual(@as(u32, 14), diag.span.start.column);
+    try std.testing.expectEqual(@as(u32, 1), diag.span.end.line);
+    try std.testing.expectEqual(@as(u32, 17), diag.span.end.column);
+}
+
+test "parseLangPragma: CPP error continues collecting extensions and warnings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const result = try parseTestModuleWithDiags(arena.allocator(),
+        "{-# LANGUAGE CPP, NoImplicitPrelude, Bogus #-}\nx = 1\n",
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), result.module.declarations.len);
+    try std.testing.expect(result.module.language_extensions.contains(.NoImplicitPrelude));
+    try std.testing.expectEqual(@as(usize, 1), result.module.language_extensions.count());
+    try std.testing.expect(result.diags.hasErrors());
+    try std.testing.expectEqual(@as(usize, 2), result.diags.diagnostics.items.len);
+
+    const cpp_diag = result.diags.diagnostics.items[0];
+    try std.testing.expectEqual(diag_mod.Severity.@"error", cpp_diag.severity);
+    try std.testing.expectEqual(diag_mod.DiagnosticCode.parse_error, cpp_diag.code);
+    try std.testing.expectEqualStrings(
+        "CPP preprocessing is not supported: rhc does not run a C preprocessor",
+        cpp_diag.message,
+    );
+    try std.testing.expectEqual(@as(u32, 1), cpp_diag.span.start.line);
+    try std.testing.expectEqual(@as(u32, 14), cpp_diag.span.start.column);
+    try std.testing.expectEqual(@as(u32, 17), cpp_diag.span.end.column);
+
+    const bogus_diag = result.diags.diagnostics.items[1];
+    try std.testing.expectEqual(diag_mod.Severity.warning, bogus_diag.severity);
+    try std.testing.expectEqual(diag_mod.DiagnosticCode.parse_error, bogus_diag.code);
+    try std.testing.expectEqualStrings("unrecognised LANGUAGE extension: Bogus", bogus_diag.message);
+    try std.testing.expectEqual(@as(u32, 1), bogus_diag.span.start.line);
+    try std.testing.expectEqual(@as(u32, 38), bogus_diag.span.start.column);
+    try std.testing.expectEqual(@as(u32, 43), bogus_diag.span.end.column);
+}
+
+test "parseLangPragma: NoCPP remains an unrecognised extension warning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const result = try parseTestModuleWithDiags(arena.allocator(),
+        "{-# LANGUAGE NoCPP #-}\nx = 1\n",
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), result.module.declarations.len);
+    try std.testing.expectEqual(@as(usize, 0), result.module.language_extensions.count());
+    try std.testing.expect(!result.diags.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), result.diags.diagnostics.items.len);
+
+    const diag = result.diags.diagnostics.items[0];
+    try std.testing.expectEqual(diag_mod.Severity.warning, diag.severity);
+    try std.testing.expectEqual(diag_mod.DiagnosticCode.parse_error, diag.code);
+    try std.testing.expectEqualStrings("unrecognised LANGUAGE extension: NoCPP", diag.message);
+    try std.testing.expectEqual(@as(u32, 1), diag.span.start.line);
+    try std.testing.expectEqual(@as(u32, 14), diag.span.start.column);
+    try std.testing.expectEqual(@as(u32, 19), diag.span.end.column);
 }
 
 // ============================================================================
