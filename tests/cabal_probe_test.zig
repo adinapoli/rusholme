@@ -808,6 +808,8 @@ test "cabal probe: --make simple executable smoke" {
         include_dir,
         "-XHaskell2010",
         "-fbuilding-cabal-package",
+        "-clear-package-db",
+        "-global-package-db",
         "-no-user-package-db",
         "-Wmissing-home-modules",
         "-v0",

@@ -244,7 +244,7 @@ pub const Error = error{
     DuplicatePackage,
     /// A .conf file exists but is malformed.
     InvalidConf,
-    /// The HOME environment variable is not set (required for defaultPath).
+    /// The HOME environment variable is not set or is empty (required for defaultPath).
     HomeDirectoryUnset,
     /// The requested package was not found in the store.
     PackageNotFound,
@@ -266,7 +266,7 @@ pub const Error = error{
 /// - `os`: from `builtin.os.tag` (e.g., "linux", "macos", "windows")
 /// - `version`: the compiler version injected by the build system via `build_options`
 ///
-/// Returns `error.HomeDirectoryUnset` if `HOME` is not in the environment.
+/// Returns `error.HomeDirectoryUnset` if `HOME` is unset or empty.
 /// The caller owns the returned string and must free it with `alloc.free`.
 ///
 pub fn defaultPath(alloc: std.mem.Allocator) Error![]const u8 {
@@ -292,6 +292,7 @@ pub fn defaultPath(alloc: std.mem.Allocator) Error![]const u8 {
     }
     const home_ptr = std.c.getenv("HOME") orelse return error.HomeDirectoryUnset;
     const home: []const u8 = std.mem.span(home_ptr);
+    if (home.len == 0) return error.HomeDirectoryUnset;
     const platform_segment = try std.fmt.allocPrint(alloc, "{s}-{s}-{s}", .{ arch, os_tag, VERSION });
     defer alloc.free(platform_segment);
     return std.fs.path.join(alloc, &.{ home, ".rhc", "store", platform_segment });
@@ -445,6 +446,34 @@ test "defaultPath generates correct format" {
     const os_tag = @tagName(builtin.os.tag);
     try std.testing.expect(std.mem.indexOf(u8, path, arch_tag) != null);
     try std.testing.expect(std.mem.indexOf(u8, path, os_tag) != null);
+}
+
+test "defaultPath rejects unset or empty HOME" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const saved_home: ?[:0]u8 = if (std.c.getenv("HOME")) |ptr|
+        try std.testing.allocator.dupeZ(u8, std.mem.span(ptr))
+    else
+        null;
+    defer {
+        if (saved_home) |home| {
+            _ = c_env.setenv("HOME", home.ptr, 1);
+            std.testing.allocator.free(home);
+        } else {
+            _ = c_env.unsetenv("HOME");
+        }
+    }
+
+    _ = c_env.unsetenv("HOME");
+    try std.testing.expectError(error.HomeDirectoryUnset, defaultPath(std.testing.allocator));
+
+    _ = c_env.setenv("HOME", "", 1);
+    try std.testing.expectError(error.HomeDirectoryUnset, defaultPath(std.testing.allocator));
 }
 
 test "computeKey generates SHA256-based key" {

@@ -11,7 +11,11 @@
 //!   `-hide-all-packages` alongside these; both are tolerated.
 //! - Driver mode: `--make` (default), `-c`, `@response-file`, and the GHC
 //!   flag set Cabal emits are parsed into `DriverOptions` and mapped to
-//!   `cmdBuild`.  `-c` is compile-only: it sets `--no-link`, emits per-module
+//!   `cmdBuild`.  Package-database stack flags (`-clear-package-db`,
+//!   `-global-package-db`, `-user-package-db`, `-package-db`,
+//!   `-no-user-package-db`) are applied sequentially in GHC order and resolved
+//!   for artifact lookup with the highest-precedence entry first (#1040).
+//!   `-c` is compile-only: it sets `--no-link`, emits per-module
 //!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
 //!   not produce an executable, and rejects `-o`.
 //! - Unsupported codegen/link flags and `-X<Extension>` flags other than
@@ -20,8 +24,12 @@
 //!
 //! Deliberately deferred (parsed and recorded, not yet enforced):
 //! - package visibility and unit-id semantics (`-hide-all-packages`,
-//!   `-package`, `-package-id`, `-this-unit-id`, `-no-user-package-db`),
-//!   tracked in: https://github.com/adinapoli/rusholme/issues/1032
+//!   `-package`, `-package-id`, `-this-unit-id`), tracked in:
+//!   https://github.com/adinapoli/rusholme/issues/1032
+//! - package-DB stack flags control package-database artifact search only;
+//!   visibility and descriptor-based resolution remain #1032, and source-
+//!   prepended boot modules are still present even with an empty stack
+//!   (including after `-clear-package-db`).
 //! - CLI `-X` injection into `CompileEnv` and transitive `--make` import
 //!   chasing, tracked in: https://github.com/adinapoli/rusholme/issues/1033
 //! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
@@ -247,6 +255,9 @@ const show_options = [_][]const u8{
     "-O1",
     "-O2",
     "-package-db",
+    "-clear-package-db",
+    "-global-package-db",
+    "-user-package-db",
     "-package",
     "-package-id",
     "-package-env",
@@ -482,17 +493,30 @@ pub const Jobs = union(enum) {
     n: u32,
 };
 
+/// One entry in GHC's ordered package-database stack, low-to-high precedence
+/// (the last entry wins).  `-clear-package-db` empties the stack;
+/// `-global-package-db`, `-user-package-db` and `-package-db <path>` push
+/// entries; `-no-user-package-db` removes `user` entries present at that
+/// point.  Duplicates are preserved.
+pub const PackageDb = union(enum) {
+    global,
+    user,
+    specific: []const u8,
+};
+
+/// The parsed default stack: RHC's implicit global DB and no user DB.
+const default_package_db_stack = [_]PackageDb{.{ .global = {} }};
+
 pub const DriverOptions = struct {
     mode: DriverMode = .make,
     output: ?[]const u8 = null,
     opt_level: DriverOptLevel = .O0,
-    package_dbs: []const []const u8 = &.{},
+    package_db_stack: []const PackageDb = &default_package_db_stack,
     package_env_clear: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
     hide_all_packages: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
     packages: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
     package_ids: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
     this_unit_id: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
-    no_user_package_db: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
     building_cabal_package: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     output_dir: ?[]const u8 = null,
     obj_dir: ?[]const u8 = null,
@@ -522,7 +546,8 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
 
     var import_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     try import_paths.append(allocator, ".");
-    var package_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var package_db_stack: std.ArrayListUnmanaged(PackageDb) = .empty;
+    try package_db_stack.append(allocator, .{ .global = {} });
     var packages: std.ArrayListUnmanaged([]const u8) = .empty;
     var package_ids: std.ArrayListUnmanaged([]const u8) = .empty;
     var include_dirs: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -588,8 +613,29 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
             opts.building_cabal_package = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "-clear-package-db")) {
+            package_db_stack.clearRetainingCapacity();
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-global-package-db")) {
+            try package_db_stack.append(allocator, .{ .global = {} });
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-user-package-db")) {
+            try package_db_stack.append(allocator, .{ .user = {} });
+            continue;
+        }
         if (std.mem.eql(u8, arg, "-no-user-package-db")) {
-            opts.no_user_package_db = true;
+            var write: usize = 0;
+            for (package_db_stack.items) |entry| {
+                switch (entry) {
+                    .user => continue,
+                    else => {},
+                }
+                package_db_stack.items[write] = entry;
+                write += 1;
+            }
+            package_db_stack.items.len = write;
             continue;
         }
         if (std.mem.eql(u8, arg, "-w")) {
@@ -668,7 +714,7 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
             .missing => return failDriver(allocator, "rhc: -package-db requires an argument", .{}),
             .value => |value| {
                 if (value.len == 0) return failDriver(allocator, "rhc: -package-db requires a non-empty argument", .{});
-                try package_dbs.append(allocator, value);
+                try package_db_stack.append(allocator, .{ .specific = value });
                 continue;
             },
         }
@@ -742,7 +788,7 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8) error{Out
     }
     if (inputs.items.len == 0) return failDriver(allocator, "rhc: no input files", .{});
 
-    opts.package_dbs = try package_dbs.toOwnedSlice(allocator);
+    opts.package_db_stack = try package_db_stack.toOwnedSlice(allocator);
     opts.packages = try packages.toOwnedSlice(allocator);
     opts.package_ids = try package_ids.toOwnedSlice(allocator);
     opts.import_paths = try import_paths.toOwnedSlice(allocator);
@@ -800,6 +846,51 @@ fn consumeStringOption(
             return .matched;
         },
     }
+}
+
+// ── Package-database resolution ─────────────────────────────────────────────
+
+pub const ResolvePackageDbResult = union(enum) {
+    ok: [][]const u8,
+    @"error": []const u8,
+};
+
+const missing_user_package_db_message = "rhc: cannot resolve user package database: HOME is not set";
+
+/// Resolve the ordered package-DB stack into the search-path list consumed by
+/// `compile_env`: highest-precedence entry first, matching GHC's later-DB
+/// shadows-earlier-DB semantics and `tryLoadFromPackageDbs`'s first-match
+/// search.
+///
+/// `.global` resolves to `global_package_db` (the boot-store root reported by
+/// `--print-global-package-db`).  `.specific` resolves to its path.  `.user`
+/// resolves to `user_package_db`, which the caller computes from the user
+/// store root (`~/.rhc/store/<arch>-<os>-<version>`); a missing value yields
+/// a structured diagnostic with static storage.
+pub fn resolvePackageDbSearchPaths(
+    allocator: Allocator,
+    package_db_stack: []const PackageDb,
+    global_package_db: []const u8,
+    user_package_db: ?[]const u8,
+) error{OutOfMemory}!ResolvePackageDbResult {
+    var search_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer search_paths.deinit(allocator);
+    var i = package_db_stack.len;
+    while (i > 0) {
+        i -= 1;
+        switch (package_db_stack[i]) {
+            .global => try search_paths.append(allocator, global_package_db),
+            .specific => |path| try search_paths.append(allocator, path),
+            .user => {
+                const path = user_package_db orelse {
+                    search_paths.deinit(allocator);
+                    return .{ .@"error" = missing_user_package_db_message };
+                };
+                try search_paths.append(allocator, path);
+            },
+        }
+    }
+    return .{ .ok = try search_paths.toOwnedSlice(allocator) };
 }
 
 fn isUnsupportedCodegenFlag(arg: []const u8) bool {
@@ -911,6 +1002,17 @@ fn expectStringsEqual(expected: []const []const u8, actual: []const []const u8) 
     try testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |exp, got| {
         try testing.expectEqualStrings(exp, got);
+    }
+}
+
+fn expectPackageDbStack(expected: []const PackageDb, actual: []const PackageDb) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |exp, got| {
+        try testing.expectEqual(std.meta.activeTag(exp), std.meta.activeTag(got));
+        switch (exp) {
+            .specific => |exp_path| try testing.expectEqualStrings(exp_path, got.specific),
+            .global, .user => {},
+        }
     }
 }
 
@@ -1163,8 +1265,11 @@ test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
     try testing.expectEqualStrings("main-1.0", opts.this_unit_id.?);
     try testing.expect(opts.hide_all_packages);
     try expectStringsEqual(&.{"-Wmissing-home-modules"}, opts.warning_flags);
-    try testing.expect(opts.no_user_package_db);
-    try expectStringsEqual(&.{"dist/pkgdb"}, opts.package_dbs);
+    const expected_stack = [_]PackageDb{
+        .{ .global = {} },
+        .{ .specific = "dist/pkgdb" },
+    };
+    try expectPackageDbStack(&expected_stack, opts.package_db_stack);
     try expectStringsEqual(&.{"base-4.0"}, opts.package_ids);
     try expectStringsEqual(&.{"bytestring"}, opts.packages);
     try testing.expect(opts.haskell2010);
@@ -1229,6 +1334,187 @@ test "ghc_compat: parseDriverArgs handles -i reset semantics" {
 
     const cleared = try expectParseOk(alloc, &.{ "-i", "Main.hs" });
     try testing.expectEqual(@as(usize, 0), cleared.import_paths.len);
+}
+
+test "ghc_compat: parseDriverArgs handles package-db stack flags sequentially" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const default_opts = try expectParseOk(alloc, &.{"Main.hs"});
+    const default_expected = [_]PackageDb{.{ .global = {} }};
+    try expectPackageDbStack(&default_expected, default_opts.package_db_stack);
+
+    const cabal_opts = try expectParseOk(alloc, &.{
+        "-no-user-package-db",
+        "-package-db",
+        "a",
+        "-package-db",
+        "b",
+        "Main.hs",
+    });
+    const cabal_expected = [_]PackageDb{
+        .{ .global = {} },
+        .{ .specific = "a" },
+        .{ .specific = "b" },
+    };
+    try expectPackageDbStack(&cabal_expected, cabal_opts.package_db_stack);
+
+    const cleared = try expectParseOk(alloc, &.{ "-clear-package-db", "Main.hs" });
+    try expectPackageDbStack(&.{}, cleared.package_db_stack);
+
+    const ordered = try expectParseOk(alloc, &.{
+        "-clear-package-db",
+        "-user-package-db",
+        "-package-db",
+        "a",
+        "-global-package-db",
+        "-package-db=b",
+        "Main.hs",
+    });
+    const ordered_expected = [_]PackageDb{
+        .{ .user = {} },
+        .{ .specific = "a" },
+        .{ .global = {} },
+        .{ .specific = "b" },
+    };
+    try expectPackageDbStack(&ordered_expected, ordered.package_db_stack);
+
+    const cleared_after_adds = try expectParseOk(alloc, &.{
+        "-package-db",
+        "old",
+        "-clear-package-db",
+        "-package-db",
+        "new",
+        "Main.hs",
+    });
+    const cleared_after_expected = [_]PackageDb{.{ .specific = "new" }};
+    try expectPackageDbStack(&cleared_after_expected, cleared_after_adds.package_db_stack);
+
+    const user_removed = try expectParseOk(alloc, &.{
+        "-user-package-db",
+        "-no-user-package-db",
+        "Main.hs",
+    });
+    const default_after_user_removed = [_]PackageDb{.{ .global = {} }};
+    try expectPackageDbStack(&default_after_user_removed, user_removed.package_db_stack);
+
+    const user_readded = try expectParseOk(alloc, &.{
+        "-no-user-package-db",
+        "-user-package-db",
+        "Main.hs",
+    });
+    const readded_expected = [_]PackageDb{
+        .{ .global = {} },
+        .{ .user = {} },
+    };
+    try expectPackageDbStack(&readded_expected, user_readded.package_db_stack);
+
+    const user_compacted = try expectParseOk(alloc, &.{
+        "-clear-package-db",
+        "-user-package-db",
+        "-user-package-db",
+        "-no-user-package-db",
+        "-user-package-db",
+        "Main.hs",
+    });
+    const compacted_expected = [_]PackageDb{.{ .user = {} }};
+    try expectPackageDbStack(&compacted_expected, user_compacted.package_db_stack);
+
+    const duplicates = try expectParseOk(alloc, &.{
+        "-clear-package-db",
+        "-package-db",
+        "a",
+        "-package-db",
+        "a",
+        "-global-package-db",
+        "-global-package-db",
+        "Main.hs",
+    });
+    const duplicates_expected = [_]PackageDb{
+        .{ .specific = "a" },
+        .{ .specific = "a" },
+        .{ .global = {} },
+        .{ .global = {} },
+    };
+    try expectPackageDbStack(&duplicates_expected, duplicates.package_db_stack);
+
+    try expectParseError(alloc, &.{ "Main.hs", "-package-db" }, &.{"-package-db requires an argument"});
+    try expectParseError(alloc, &.{ "Main.hs", "-package-db", "" }, &.{"-package-db requires a non-empty argument"});
+}
+
+test "ghc_compat: resolvePackageDbSearchPaths reverses stack and maps entries" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const stack = [_]PackageDb{
+        .{ .global = {} },
+        .{ .specific = "low" },
+        .{ .user = {} },
+        .{ .specific = "high" },
+        .{ .specific = "high" },
+    };
+    switch (try resolvePackageDbSearchPaths(alloc, &stack, "/boot/global", "/home/u/.rhc/store/triple")) {
+        .ok => |paths| try expectStringsEqual(
+            &.{ "high", "high", "/home/u/.rhc/store/triple", "low", "/boot/global" },
+            paths,
+        ),
+        .@"error" => |msg| {
+            std.debug.print("unexpected resolution error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const no_user_stack = [_]PackageDb{
+        .{ .global = {} },
+        .{ .specific = "pkg" },
+    };
+    switch (try resolvePackageDbSearchPaths(alloc, &no_user_stack, "/boot/global", null)) {
+        .ok => |paths| try expectStringsEqual(&.{ "pkg", "/boot/global" }, paths),
+        .@"error" => |msg| {
+            std.debug.print("unexpected resolution error without user db: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const empty_stack = [_]PackageDb{};
+    switch (try resolvePackageDbSearchPaths(alloc, &empty_stack, "/boot/global", null)) {
+        .ok => |paths| try expectStringsEqual(&.{}, paths),
+        .@"error" => |msg| {
+            std.debug.print("unexpected resolution error for empty stack: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const user_stack = [_]PackageDb{.{ .user = {} }};
+    switch (try resolvePackageDbSearchPaths(alloc, &user_stack, "/boot/global", null)) {
+        .ok => {
+            std.debug.print("expected user package db resolution error\n", .{});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            try testing.expect(std.mem.indexOf(u8, msg, "user package database") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "HOME") != null);
+        },
+    }
+}
+
+test "ghc_compat: resolvePackageDbSearchPaths frees accumulated paths on user-db error" {
+    const stack = [_]PackageDb{
+        .{ .user = {} },
+        .{ .specific = "higher" },
+        .{ .global = {} },
+    };
+    switch (try resolvePackageDbSearchPaths(testing.allocator, &stack, "/boot/global", null)) {
+        .ok => {
+            std.debug.print("expected user package db resolution error\n", .{});
+            return error.TestUnexpectedResult;
+        },
+        .@"error" => |msg| {
+            try testing.expectEqualStrings(missing_user_package_db_message, msg);
+        },
+    }
 }
 
 test "ghc_compat: parseDriverArgs handles package-env and modes" {
@@ -1540,6 +1826,10 @@ test "ghc_compat: handleQuery --show-options and -package-env=- tolerance" {
     try testing.expect(std.mem.indexOf(u8, output, "--make\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-O2\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-clear-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-global-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-user-package-db\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-no-user-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-c\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-XHaskell2010\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "--info\n") != null);
