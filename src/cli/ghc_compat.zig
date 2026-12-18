@@ -32,8 +32,18 @@
 //!   https://github.com/adinapoli/rusholme/issues/1059), and
 //!   `-clear-package-db` clears both env-derived entries and their validation
 //!   metadata.  `-c` is compile-only: it sets `--no-link`, emits per-module
-//!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
-//!   not produce an executable, and rejects `-o`.
+//!   `.bc` artifacts into the object directory (`-odir`, default `.`) and
+//!   `.rhi` artifacts into the interface directory (`-hidir`, default `.`),
+//!   does not produce an executable, and rejects `-o`.  Output directories
+//!   follow GHC's ordered `setOutputDir` semantics: `-outputdir` sets object,
+//!   interface, HIE and stub directories at that point, later specific flags
+//!   override only their own directory, and a later `-outputdir` overrides
+//!   earlier specific flags.  `-hiedir` and `-stubdir` are validated and
+//!   recorded as no-ops because RHC emits no `.hie` or FFI stub artifacts
+//!   (tracked in #1071).
+//!   Canonical boot-package modules are compiled and linked but their `.rhi`
+//!   and `.bc` files are excluded from user output directories; the bootstrap
+//!   opts in with `rhc build --emit-boot-artifacts` (#1034).
 //! - Unsupported codegen/link flags and unrecognised `-X<Extension>` flags
 //!   are rejected with explicit diagnostics rather than silently ignored.
 //!   `-XHaskell2010` selects the Haskell 2010 baseline without clearing
@@ -60,8 +70,6 @@
 //!   hidden package-owned boot modules are rejected by #1032.
 //! - transitive `--make` import chasing over `-i` paths,
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1033
-//! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
-//!   artifact exclusion, tracked in: https://github.com/adinapoli/rusholme/issues/1034
 //! - `-static`, `-w`/`-W*` enforcement and precise `-f*` flag classification,
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1035
 //! - eager validation and diagnostics for explicit `-package-db` paths (#1059),
@@ -655,6 +663,18 @@ fn seedPackageDbStackForPlatform(allocator: Allocator, env: DriverEnv, is_window
     return .{ .stack = stack, .env_paths = env_paths, .env_var = selected.var_name };
 }
 
+/// GHC ordered output-directory state (`setOutputDir`). `hie` and `stub` are
+/// validated and recorded so later `-outputdir`/specific flags resolve in GHC
+/// order, but they remain emission no-ops: RHC produces no `.hie` files
+/// (`flagHie = False`) and no FFI stubs yet (FFI bridge tracked in #344;
+/// artifact emission tracked in #1071).
+pub const OutputDirs = struct {
+    object: []const u8 = ".",
+    interface: []const u8 = ".",
+    hie: []const u8 = ".",
+    stub: []const u8 = ".",
+};
+
 pub const DriverOptions = struct {
     mode: DriverMode = .make,
     output: ?[]const u8 = null,
@@ -668,11 +688,7 @@ pub const DriverOptions = struct {
     package_ids: []const []const u8 = &.{},
     this_unit_id: ?[]const u8 = null,
     building_cabal_package: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
-    output_dir: ?[]const u8 = null,
-    obj_dir: ?[]const u8 = null,
-    hi_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
-    hie_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
-    stub_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
+    output_dirs: OutputDirs = .{},
     import_paths: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1033
     haskell2010: bool = false,
     /// CLI `-X<Name>` extensions collected across the invocation.
@@ -711,11 +727,16 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
     const simple_value_options = [_]struct { flag: []const u8, target: *?[]const u8 }{
         .{ .flag = "-o", .target = &opts.output },
         .{ .flag = "-this-unit-id", .target = &opts.this_unit_id },
-        .{ .flag = "-outputdir", .target = &opts.output_dir },
-        .{ .flag = "-odir", .target = &opts.obj_dir },
-        .{ .flag = "-hidir", .target = &opts.hi_dir },
-        .{ .flag = "-hiedir", .target = &opts.hie_dir },
-        .{ .flag = "-stubdir", .target = &opts.stub_dir },
+    };
+    const output_dir_options = [_]struct {
+        flag: []const u8,
+        field: enum { all, object, interface, hie, stub },
+    }{
+        .{ .flag = "-outputdir", .field = .all },
+        .{ .flag = "-odir", .field = .object },
+        .{ .flag = "-hidir", .field = .interface },
+        .{ .flag = "-hiedir", .field = .hie },
+        .{ .flag = "-stubdir", .field = .stub },
     };
 
     var saw_make = false;
@@ -850,6 +871,33 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
             .matched => continue,
             .@"error" => |msg| return .{ .@"error" = msg },
         }
+
+        var matched_output_dir = false;
+        for (output_dir_options) |spec| {
+            switch (matchValueOption(args, &i, arg, spec.flag)) {
+                .not_matched => {},
+                .missing => return failDriver(allocator, "rhc: {s} requires an argument", .{spec.flag}),
+                .value => |value| {
+                    if (value.len == 0) {
+                        return failDriver(allocator, "rhc: {s} requires a non-empty argument", .{spec.flag});
+                    }
+                    switch (spec.field) {
+                        .all => opts.output_dirs = .{
+                            .object = value,
+                            .interface = value,
+                            .hie = value,
+                            .stub = value,
+                        },
+                        .object => opts.output_dirs.object = value,
+                        .interface => opts.output_dirs.interface = value,
+                        .hie => opts.output_dirs.hie = value,
+                        .stub => opts.output_dirs.stub = value,
+                    }
+                    matched_output_dir = true;
+                },
+            }
+        }
+        if (matched_output_dir) continue;
 
         var matched_simple = false;
         for (simple_value_options) |spec| {
@@ -1515,11 +1563,10 @@ test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
     try testing.expect(opts.building_cabal_package);
     try testing.expectEqual(DriverOptLevel.O1, opts.opt_level);
     try testing.expect(opts.static_linking);
-    try testing.expectEqualStrings("dist/build", opts.output_dir.?);
-    try testing.expectEqualStrings("dist/o", opts.obj_dir.?);
-    try testing.expectEqualStrings("dist/hi", opts.hi_dir.?);
-    try testing.expectEqualStrings("dist/hie", opts.hie_dir.?);
-    try testing.expectEqualStrings("dist/stub", opts.stub_dir.?);
+    try testing.expectEqualStrings("dist/o", opts.output_dirs.object);
+    try testing.expectEqualStrings("dist/hi", opts.output_dirs.interface);
+    try testing.expectEqualStrings("dist/hie", opts.output_dirs.hie);
+    try testing.expectEqualStrings("dist/stub", opts.output_dirs.stub);
     try expectStringsEqual(&.{ "app", "." }, opts.import_paths);
     try testing.expectEqualStrings("main-1.0", opts.this_unit_id.?);
     try testing.expect(opts.hide_all_packages);
@@ -1637,7 +1684,10 @@ test "ghc_compat: parseDriverArgs handles -c, -o and optimisation levels" {
     const compile_opts = try expectParseOk(alloc, &.{ "-c", "Main.hs", "-outputdir", "out", "-O2" });
     try testing.expectEqual(DriverMode.compile_only, compile_opts.mode);
     try testing.expectEqual(DriverOptLevel.O2, compile_opts.opt_level);
-    try testing.expectEqualStrings("out", compile_opts.output_dir.?);
+    try testing.expectEqualStrings("out", compile_opts.output_dirs.object);
+    try testing.expectEqualStrings("out", compile_opts.output_dirs.interface);
+    try testing.expectEqualStrings("out", compile_opts.output_dirs.hie);
+    try testing.expectEqualStrings("out", compile_opts.output_dirs.stub);
     try testing.expect(compile_opts.output == null);
 
     const link_opts = try expectParseOk(alloc, &.{ "Main.hs", "-o", "app", "-O" });
@@ -1659,6 +1709,79 @@ test "ghc_compat: parseDriverArgs handles -c, -o and optimisation levels" {
     try expectParseError(alloc, &.{ "--make", "-c", "Main.hs" }, &.{ "--make", "-c" });
     try expectParseError(alloc, &.{ "Main.hs", "-o" }, &.{"-o requires an argument"});
     try expectParseError(alloc, &.{"-c"}, &.{"no input files"});
+}
+
+test "ghc_compat: parseDriverArgs applies ordered output directory semantics" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const default_opts = try expectParseOk(alloc, &.{"Main.hs"});
+    try testing.expectEqualStrings(".", default_opts.output_dirs.object);
+    try testing.expectEqualStrings(".", default_opts.output_dirs.interface);
+    try testing.expectEqualStrings(".", default_opts.output_dirs.hie);
+    try testing.expectEqualStrings(".", default_opts.output_dirs.stub);
+
+    const distinct = try expectParseOk(alloc, &.{
+        "-outputdir", "out",
+        "-odir",      "obj",
+        "-hidir",     "hi",
+        "-hiedir",    "hie",
+        "-stubdir",   "stub",
+        "-c",         "Main.hs",
+    });
+    try testing.expectEqualStrings("obj", distinct.output_dirs.object);
+    try testing.expectEqualStrings("hi", distinct.output_dirs.interface);
+    try testing.expectEqualStrings("hie", distinct.output_dirs.hie);
+    try testing.expectEqualStrings("stub", distinct.output_dirs.stub);
+
+    // `-hiedir`/`-stubdir` are recorded in order without affecting the
+    // object/interface directories that RHC actually emits into.
+    const noop_dirs = try expectParseOk(alloc, &.{
+        "-outputdir", "out",
+        "-hiedir",    "ignored-hie",
+        "-stubdir",   "ignored-stub",
+        "Main.hs",
+    });
+    try testing.expectEqualStrings("out", noop_dirs.output_dirs.object);
+    try testing.expectEqualStrings("out", noop_dirs.output_dirs.interface);
+    try testing.expectEqualStrings("ignored-hie", noop_dirs.output_dirs.hie);
+    try testing.expectEqualStrings("ignored-stub", noop_dirs.output_dirs.stub);
+
+    // A later `-outputdir` overrides earlier specific flags.
+    const output_last = try expectParseOk(alloc, &.{
+        "-odir",      "x",
+        "-hidir",     "h",
+        "-outputdir", "y",
+        "Main.hs",
+    });
+    try testing.expectEqualStrings("y", output_last.output_dirs.object);
+    try testing.expectEqualStrings("y", output_last.output_dirs.interface);
+    try testing.expectEqualStrings("y", output_last.output_dirs.hie);
+    try testing.expectEqualStrings("y", output_last.output_dirs.stub);
+
+    // Later specific flags override only their own directory.
+    const output_first = try expectParseOk(alloc, &.{
+        "-outputdir", "y",
+        "-odir",      "x",
+        "-hidir",     "h",
+        "Main.hs",
+    });
+    try testing.expectEqualStrings("x", output_first.output_dirs.object);
+    try testing.expectEqualStrings("h", output_first.output_dirs.interface);
+    try testing.expectEqualStrings("y", output_first.output_dirs.hie);
+    try testing.expectEqualStrings("y", output_first.output_dirs.stub);
+
+    const equals_form = try expectParseOk(alloc, &.{ "-outputdir=eq", "-stubdir=eqstub", "Main.hs" });
+    try testing.expectEqualStrings("eq", equals_form.output_dirs.object);
+    try testing.expectEqualStrings("eq", equals_form.output_dirs.interface);
+    try testing.expectEqualStrings("eq", equals_form.output_dirs.hie);
+    try testing.expectEqualStrings("eqstub", equals_form.output_dirs.stub);
+
+    for ([_][]const u8{ "-outputdir", "-odir", "-hidir", "-hiedir", "-stubdir" }) |flag| {
+        try expectParseError(alloc, &.{ "Main.hs", flag }, &.{ flag, "requires an argument" });
+        try expectParseError(alloc, &.{ "Main.hs", flag, "" }, &.{ flag, "requires a non-empty argument" });
+    }
 }
 
 test "ghc_compat: parseDriverArgs handles -i reset semantics" {
@@ -2143,6 +2266,7 @@ test "ghc_compat: parseDriverArgs rejects unsupported codegen and language flags
         "-threaded",
         "-fPIC",
         "-fno-code",
+        "-fwrite-ide-info",
         "-optc-O2",
         "-optl-lm",
         "-opta-x",

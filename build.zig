@@ -697,11 +697,13 @@ pub fn build(b: *std.Build) void {
     // to zig-out/lib/, invoke rhc once to compile the whole layered Prelude
     // stack into pre-built `.rhi` + `.bc` artifacts under the rhc-store dir.
     //
-    // A single `rhc build --no-link --artifact-dir <store> lib/Prelude.hs`
-    // invocation pulls in every boot module via the source-prepend, so all
-    // eleven modules (RHC.Prim, GHC.Base, the nine base modules, and
-    // Prelude) land under their `<pkg>-<version>/` package directories from
-    // one run.
+    // A single `rhc build --no-link --artifact-dir <store> --emit-boot-artifacts
+    // lib/Prelude.hs` invocation pulls in every boot module via the
+    // source-prepend, so all eleven modules (RHC.Prim, GHC.Base, the nine base
+    // modules, and Prelude) land under their `<pkg>-<version>/` package
+    // directories from one run. `--emit-boot-artifacts` is the bootstrap-only
+    // opt-in: ordinary `rhc build --artifact-dir` and GHC driver output
+    // directories exclude canonical boot module artifacts (#1034).
     //
     // Subsequent `rhc build` invocations on user code see the populated
     // store via the baked-in `default_package_db` path (#837 deliverable 2).
@@ -714,6 +716,7 @@ pub fn build(b: *std.Build) void {
     const bootstrap_run = b.addRunArtifact(exe);
     bootstrap_run.addArgs(&.{ "build", "--no-link", "--artifact-dir" });
     bootstrap_run.addArg(default_pkg_db_option);
+    bootstrap_run.addArg("--emit-boot-artifacts");
     bootstrap_run.step.dependOn(&clean_legacy_store.step);
     // rhc auto-prepends every other boot module via its baked-in paths;
     // passing Prelude as the positional triggers the whole layered

@@ -14,6 +14,8 @@
 //!                          Backends: native (default), jit, wasm, c.
 //!                          --package-db may be given multiple times; paths
 //!                          are searched in order for pre-built .rhi files.
+//!                          --artifact-dir writes per-module .rhi/.bc files
+//!                          (boot artifacts only with --emit-boot-artifacts).
 //!   rhc repl               Interactive REPL (read-eval-print loop)
 //!   rhc pkg <subcommand>   Package management (list, describe, install, …)
 //!   rhc --help             Show this help message
@@ -24,7 +26,8 @@
 //!   rhc [--make|-c] [GHC flags] <file.hs|Module> ... [-o <out>]
 //!                          Driver-style invocation mapped onto cmdBuild.
 //!                          -c (compile-only) emits per-module .bc/.rhi
-//!                          artifacts without linking; -o is rejected.
+//!                          artifacts to -odir/-hidir (default `.`) without
+//!                          linking; -o is rejected.
 //!   rhc @response-file     GHC/Cabal response files are expanded first.
 
 const std = @import("std");
@@ -422,6 +425,7 @@ pub fn main(init: std.process.Init) !void {
                 \\    --rts <str>              RTS heap backend: arena (default) or immix.
                 \\    --package-db <str>...    Package database path (may be repeated).
                 \\    --artifact-dir <str>     Write per-module .rhi+.bc artifacts to this dir; module name dots become subdirs.
+                \\    --emit-boot-artifacts    Include boot-package artifacts under <pkg>-<version>/ (requires --artifact-dir).
                 \\    --no-link                Skip the final link step; emit only per-module artifacts.
                 \\    --no-boot                Skip auto-prepend of boot modules (RHC.Prim, Prelude, …).
                 \\    --repl                   Compile for REPL use (internal).
@@ -440,6 +444,7 @@ pub fn main(init: std.process.Init) !void {
                 \\    --rts <str>              RTS heap backend: arena (default) or immix.
                 \\    --package-db <str>...    Package database path (may be repeated).
                 \\    --artifact-dir <str>     Write per-module .rhi+.bc artifacts to this dir; module name dots become subdirs.
+                \\    --emit-boot-artifacts    Include boot-package artifacts under <pkg>-<version>/ (requires --artifact-dir).
                 \\    --no-link                Skip the final link step; emit only per-module artifacts.
                 \\    --no-boot                Skip auto-prepend of boot modules (RHC.Prim, Prelude, …).
                 \\<str>...
@@ -466,6 +471,18 @@ pub fn main(init: std.process.Init) !void {
             const file_paths = build_res.positionals[0];
             if (file_paths.len == 0) {
                 try writeStderr(io, "rhc build: missing file argument\n");
+                std.process.exit(1);
+            }
+
+            const artifact_dir = build_res.args.@"artifact-dir";
+            const emit_boot_artifacts = build_res.args.@"emit-boot-artifacts" != 0;
+            if (emit_boot_artifacts and artifact_dir == null) {
+                try emitCliErrorFmt(
+                    allocator,
+                    io,
+                    "rhc build: --emit-boot-artifacts requires --artifact-dir",
+                    .{},
+                );
                 std.process.exit(1);
             }
 
@@ -538,7 +555,11 @@ pub fn main(init: std.process.Init) !void {
                 std.EnumSet(rusholme.frontend.ast.LanguageExtension).initEmpty(),
                 opt_level,
                 rts_backend,
-                build_res.args.@"artifact-dir",
+                .{
+                    .rhi_dir = artifact_dir,
+                    .bc_dir = artifact_dir,
+                    .emit_boot_artifacts = emit_boot_artifacts,
+                },
                 build_res.args.@"no-link" != 0,
                 build_res.args.@"no-boot" != 0,
             );
@@ -689,7 +710,11 @@ fn tryGhcCompat(
         .O1 => .O1,
         .O2 => .O2,
     };
-    const artifact_dir = opts.obj_dir orelse opts.output_dir;
+    const artifact_output = ArtifactOutput{
+        .rhi_dir = opts.output_dirs.interface,
+        .bc_dir = opts.output_dirs.object,
+        .emit_boot_artifacts = false,
+    };
     const no_link = opts.mode == .compile_only or opts.no_link;
 
     var user_package_db: ?[]const u8 = null;
@@ -748,7 +773,7 @@ fn tryGhcCompat(
         opts.language_extensions,
         opt_level,
         .arena,
-        artifact_dir,
+        artifact_output,
         no_link,
         false,
     );
@@ -1177,6 +1202,34 @@ fn assembleSourceModules(
     return source_modules.toOwnedSlice(arena_alloc);
 }
 
+/// Per-module artifact destination plan shared by `cmdBuild`/`emitNative`.
+///
+/// `null` directory fields preserve the legacy native behaviour for `rhc build`
+/// without `--artifact-dir`: no `.rhi` files are written and `.bc` files land
+/// in the current working directory. GHC-compatible driver invocations always
+/// provide explicit directories (default `.`, #1034), suppressing
+/// source-adjacent boot `.rhi` cache writes via `cache_boot_sources = false`.
+/// `emit_boot_artifacts` opts into durable `.rhi`/`.bc` files for canonical
+/// boot-package modules (package-prefixed layout); otherwise those modules are
+/// still compiled and linked but produce no files in user output directories.
+const ArtifactOutput = struct {
+    rhi_dir: ?[]const u8 = null,
+    bc_dir: ?[]const u8 = null,
+    emit_boot_artifacts: bool = false,
+};
+
+/// Whether `module_name` may emit durable `.rhi`/`.bc` artifacts under
+/// `ArtifactOutput`. Canonical boot sources are suppressed unless the caller
+/// explicitly opted into boot-store emission; user modules (including a local
+/// file shadowing a boot-module name) always emit.
+fn shouldEmitModuleArtifact(
+    source_modules: []const rusholme.modules.compile_env.SourceModule,
+    module_name: []const u8,
+    emit_boot_artifacts: bool,
+) bool {
+    return emit_boot_artifacts or bootPackageForSourceModule(source_modules, module_name) == null;
+}
+
 fn cmdBuild(
     allocator: std.mem.Allocator,
     io: Io,
@@ -1189,7 +1242,7 @@ fn cmdBuild(
     language_extensions: std.EnumSet(rusholme.frontend.ast.LanguageExtension),
     opt_level: rusholme.backend.llvm.OptLevel,
     rts_backend: rusholme.backend.grin_to_llvm.RtsBackend,
-    artifact_dir: ?[]const u8,
+    artifact_output: ArtifactOutput,
     no_link: bool,
     no_boot: bool,
 ) !void {
@@ -1217,7 +1270,8 @@ fn cmdBuild(
     // cache-only force module would be incomplete and fail to link (full
     // cache-only codegen is tracked in:
     // https://github.com/adinapoli/rusholme/issues/840).
-    const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir == null);
+    const cache_boot_sources = artifact_output.rhi_dir == null and artifact_output.bc_dir == null;
+    const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, cache_boot_sources);
 
     var session_result = try compile_env_mod.compileProgramWithOptions(
         arena_alloc,
@@ -1246,18 +1300,23 @@ fn cmdBuild(
 
     const module_order = session_result.result.module_order;
 
-    // ── Store-mode `.rhi` export ────────────────────────────────────────
-    // When `--artifact-dir` is given, write one `.rhi` per locally-compiled
-    // module into the canonical store layout. Boot modules from the
-    // canonical boot sources land under `<artifact_dir>/<pkg>-<version>/`,
-    // arbitrary user modules stay flat at `<artifact_dir>/<Module/Path>.rhi`.
+    // ── Per-module `.rhi` export ───────────────────────────────────────
+    // When `artifact_output.rhi_dir` is set (native `--artifact-dir` or the
+    // GHC-compatible driver's `-hidir`/`-outputdir`, default `.`), write one
+    // `.rhi` per locally-compiled module. Canonical boot modules are skipped
+    // unless `emit_boot_artifacts` is set (`rhc build --emit-boot-artifacts`),
+    // so boot-store artifacts never pollute user output directories; when
+    // emitted for bootstrap they land under `<dir>/<pkg>-<version>/`.
+    // Arbitrary user modules stay flat at `<dir>/<Module/Path>.rhi` (a user
+    // source shadowing a boot module is user code and emits flat).
     // Modules loaded from `--package-db` (including preloaded cached
     // interfaces) have no parsed source entry and already have their `.rhi`
     // in the source db, so they are skipped: rewriting would clobber the
     // cached artifact (e.g. when the package DB is the cwd via `"."`).
-    if (artifact_dir) |dir| {
+    if (artifact_output.rhi_dir) |dir| {
         for (module_order) |mod_name| {
             const parsed = session.parsed_modules.get(mod_name) orelse continue; // package-db/cached module
+            if (!shouldEmitModuleArtifact(source_modules, mod_name, artifact_output.emit_boot_artifacts)) continue;
             const iface = session.ifaces.get(mod_name) orelse continue;
             // Prefer the source-declared `module Foo where` name over
             // the path-inferred one so `lib/rhc-prim/RHC/Prim.hs`
@@ -1412,10 +1471,11 @@ fn cmdBuild(
     };
 
     // ── Dispatch to backend-specific emission ─────────────────────────────
-    // `--artifact-dir` is only supported on the native backend for now.  JIT
-    // and WASM paths emit bitcode shapes that aren't directly consumable as
-    // store artifacts yet; the boot-store layout only needs native bitcode.
-    if (artifact_dir != null and backend_kind != .native) {
+    // Explicit artifact directories are only supported on the native backend
+    // for now. JIT and WASM paths emit bitcode shapes that aren't directly
+    // consumable as store artifacts yet; the boot-store layout only needs
+    // native bitcode.
+    if ((artifact_output.rhi_dir != null or artifact_output.bc_dir != null) and backend_kind != .native) {
         var stderr_buf: [4096]u8 = undefined;
         var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
         const stderr = &stderr_fw.interface;
@@ -1424,7 +1484,7 @@ fn cmdBuild(
         std.process.exit(1);
     }
     switch (backend_kind) {
-        .native => try emitNative(arena_alloc, io, session, source_modules, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params, artifact_dir, no_link),
+        .native => try emitNative(arena_alloc, io, session, source_modules, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params, artifact_output, no_link),
         .jit => try emitJit(arena_alloc, io, session, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params),
         .wasm => try emitWasm(arena_alloc, io, session, module_order, per_module_grin.items, all_grin, output_name, opt_level, rts_backend, strict_params),
         .c => {
@@ -1442,10 +1502,13 @@ fn cmdBuild(
 
 /// Emit native executable (the original cmdBuild logic).
 ///
-/// When `artifact_dir` is non-null, per-module `.bc` files are written into
-/// `<artifact_dir>/<Module/Path>.bc` (dots → slashes), or under
-/// `<artifact_dir>/<pkg>-<version>/` for canonical boot package modules,
-/// instead of the current working directory.  When `no_link` is true, the
+/// When `artifact_output.bc_dir` is non-null, per-module `.bc` files are
+/// written into `<bc_dir>/<Module/Path>.bc` (dots → slashes), or under
+/// `<bc_dir>/<pkg>-<version>/` for canonical boot package modules when
+/// `emit_boot_artifacts` is set. Otherwise `.bc` files land in the current
+/// working directory (legacy native behaviour). Boot-package modules are
+/// always compiled and linked, but their `.bc` files are only emitted when
+/// opted in (`rhc build --emit-boot-artifacts`). When `no_link` is true, the
 /// final link step is skipped — useful when emitting boot-package artifacts
 /// that have no `main`.
 fn emitNative(
@@ -1460,7 +1523,7 @@ fn emitNative(
     opt_level: rusholme.backend.llvm.OptLevel,
     rts_backend: rusholme.backend.grin_to_llvm.RtsBackend,
     strict_params: ?*const rusholme.core.demand.StrictnessMap,
-    artifact_dir: ?[]const u8,
+    artifact_output: ArtifactOutput,
     no_link: bool,
 ) !void {
     const llvm = rusholme.backend.llvm;
@@ -1538,7 +1601,8 @@ fn emitNative(
         // (e.g. `/tmp/Foo.hs`) produce `Foo.bc` rather than the
         // path-mangled `.tmp.Foo.bc` `inferModuleName` would yield (#453).
         const bc_stem: []const u8 = parsed.module_name;
-        const bc_path = if (artifact_dir) |dir| blk: {
+        const bc_path: ?[]const u8 = if (artifact_output.bc_dir) |dir| blk: {
+            if (!shouldEmitModuleArtifact(source_modules, mod_name, artifact_output.emit_boot_artifacts)) break :blk null;
             const package = bootPackageForSourceModule(source_modules, mod_name);
             const full_stem = try artifactStem(arena_alloc, dir, bc_stem, package);
             defer arena_alloc.free(full_stem);
@@ -1546,14 +1610,16 @@ fn emitNative(
             try ensureParentDirs(io, p);
             break :blk p;
         } else try std.fmt.allocPrint(arena_alloc, "{s}.bc", .{bc_stem});
-        llvm.writeBitcodeToFile(llvm_mod, bc_path) catch |err| {
-            var stderr_buf: [4096]u8 = undefined;
-            var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
-            const stderr = &stderr_fw.interface;
-            try stderr.print("rhc: failed to write bitcode for module '{s}': {}\n", .{ mod_name, err });
-            try stderr.flush();
-            std.process.exit(1);
-        };
+        if (bc_path) |path| {
+            llvm.writeBitcodeToFile(llvm_mod, path) catch |err| {
+                var stderr_buf: [4096]u8 = undefined;
+                var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
+                const stderr = &stderr_fw.interface;
+                try stderr.print("rhc: failed to write bitcode for module '{s}': {}\n", .{ mod_name, err });
+                try stderr.flush();
+                std.process.exit(1);
+            };
+        }
 
         try llvm_modules.append(arena_alloc, llvm_mod);
     }

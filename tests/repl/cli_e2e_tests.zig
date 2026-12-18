@@ -225,6 +225,46 @@ fn tmpDirPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]const u
     return allocator.dupe(u8, path_z);
 }
 
+/// Assert that `relative_path` is a directory containing exactly `expected`
+/// files (no subdirectories or unexpected boot-package artifacts).
+fn expectDirectoryFilesExact(
+    tmp: *std.testing.TmpDir,
+    relative_path: []const u8,
+    expected: []const []const u8,
+) !void {
+    const io = testing.io;
+    var dir = try tmp.dir.openDir(io, relative_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) {
+            std.debug.print("unexpected non-file entry '{s}' in {s}\n", .{ entry.name, relative_path });
+            return error.TestUnexpectedResult;
+        }
+        var found = false;
+        for (expected) |name| {
+            if (std.mem.eql(u8, entry.name, name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("unexpected entry '{s}' in {s}\n", .{ entry.name, relative_path });
+            return error.TestUnexpectedResult;
+        }
+        count += 1;
+    }
+    if (count != expected.len) {
+        std.debug.print(
+            "directory {s} has {d} entries, expected {d}\n",
+            .{ relative_path, count, expected.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
 /// Strip ANSI CSI escape sequences (`ESC [ ... final-byte`) from `text`.
 fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -2417,4 +2457,138 @@ test "cli e2e: ghc compat package selection and unit-id diagnostics" {
     try expectContains(malformed.stderr, "bad id");
     try expectContains(malformed.stderr, "-this-unit-id");
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-exe", .{}));
+}
+
+test "cli e2e: ghc compat -c honors distinct output directories and excludes boot artifacts" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Helper.hs",
+        .data = "module Helper where\n\ngreeting = \"distinct-dirs-ok\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nimport Helper\n\nmain :: IO ()\nmain = putStrLn greeting\n",
+    });
+
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const helper_path = try std.fs.path.join(allocator, &.{ dir, "Helper.hs" });
+    defer allocator.free(helper_path);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir, "out" });
+    defer allocator.free(out_dir);
+    const obj_dir = try std.fs.path.join(allocator, &.{ dir, "obj" });
+    defer allocator.free(obj_dir);
+    const hi_dir = try std.fs.path.join(allocator, &.{ dir, "hi" });
+    defer allocator.free(hi_dir);
+    const hie_dir = try std.fs.path.join(allocator, &.{ dir, "hie" });
+    defer allocator.free(hie_dir);
+    const stub_dir = try std.fs.path.join(allocator, &.{ dir, "stub" });
+    defer allocator.free(stub_dir);
+
+    var env = try sanitizedPackageEnv(allocator);
+    defer env.deinit();
+
+    const result = try runRhcWithEnvInDir(allocator, &.{
+        "-package-env=-",
+        "-c",
+        "-outputdir",
+        out_dir,
+        "-odir",
+        obj_dir,
+        "-hidir",
+        hi_dir,
+        "-hiedir",
+        hie_dir,
+        "-stubdir",
+        stub_dir,
+        "-O0",
+        main_path,
+        helper_path,
+    }, &env, dir);
+    defer result.deinit(allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc -c distinct dirs failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    try expectDirectoryFilesExact(&tmp, "obj", &.{ "Main.bc", "Helper.bc" });
+    try expectDirectoryFilesExact(&tmp, "hi", &.{ "Main.rhi", "Helper.rhi" });
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "hie", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stub", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main.bc", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main.rhi", .{}));
+}
+
+test "cli e2e: ghc compat -c -outputdir fallback excludes boot artifacts" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"outputdir-fallback-ok\"\n",
+    });
+
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir, "out" });
+    defer allocator.free(out_dir);
+
+    var env = try sanitizedPackageEnv(allocator);
+    defer env.deinit();
+
+    const result = try runRhcWithEnvInDir(allocator, &.{
+        "-package-env=-",
+        "-c",
+        "-outputdir",
+        out_dir,
+        "-O0",
+        main_path,
+    }, &env, dir);
+    defer result.deinit(allocator);
+    if (result.term.exited != 0) {
+        std.debug.print("rhc -c outputdir fallback failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    try expectDirectoryFilesExact(&tmp, "out", &.{ "Main.bc", "Main.rhi" });
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main.bc", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "Main.rhi", .{}));
+}
+
+test "cli e2e: ghc compat build --emit-boot-artifacts requires --artifact-dir" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"never\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+
+    const result = try runRhc(allocator, &.{ "build", "--no-link", "--emit-boot-artifacts", main_path });
+    defer result.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try testing.expectEqual(@as(usize, 0), result.stdout.len);
+    try expectContains(result.stderr, "rhc build: --emit-boot-artifacts requires --artifact-dir");
 }

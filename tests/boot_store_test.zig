@@ -172,6 +172,62 @@ test "boot store: absolute-path shadow Prelude routes artifacts flat and preserv
     try std.testing.expect(bc_data.len > 0);
 }
 
+test "boot store: user rhc build --artifact-dir excludes boot package artifacts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"user-only\"\n",
+    });
+    const main_path = try std.fs.path.join(alloc, &.{ tmp_root, "Main.hs" });
+    const store_path = try std.fs.path.join(alloc, &.{ tmp_root, "store" });
+
+    const argv = [_][]const u8{
+        "zig-out/bin/rhc",
+        "build",
+        "--no-link",
+        "--artifact-dir",
+        store_path,
+        main_path,
+    };
+    const result = try std.process.run(alloc, io, .{ .argv = &argv });
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("user artifact build failed (exit {d}): {s}\n", .{ code, result.stderr });
+            return error.TestUnexpectedResult;
+        },
+        else => {
+            std.debug.print("user artifact build terminated abnormally: {any}\n", .{result.term});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    for ([_][]const u8{ "Main.rhi", "Main.bc" }) |artifact_name| {
+        const artifact_path = try std.fs.path.join(alloc, &.{ store_path, artifact_name });
+        const data = try std.Io.Dir.readFileAlloc(.cwd(), io, artifact_path, alloc, .limited(16 * 1024 * 1024));
+        try std.testing.expect(data.len > 0);
+    }
+
+    for (boot_packages.packages) |pkg| {
+        const dir_name = try pkg.dirName(alloc);
+        const pkg_dir = try std.fs.path.join(alloc, &.{ store_path, dir_name });
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.access(.cwd(), io, pkg_dir, .{}));
+        for (pkg.exposed_modules) |module_name| {
+            const flat_stem = try moduleArtifactStem(alloc, store_path, module_name);
+            const flat_rhi = try std.fmt.allocPrint(alloc, "{s}.rhi", .{flat_stem});
+            const flat_bc = try std.fmt.allocPrint(alloc, "{s}.bc", .{flat_stem});
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.access(.cwd(), io, flat_rhi, .{}));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.access(.cwd(), io, flat_bc, .{}));
+        }
+    }
+}
+
 test "boot store: boot artifacts are not flat at the store root" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
