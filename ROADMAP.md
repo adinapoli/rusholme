@@ -683,7 +683,7 @@ These existing issues must be resolved before any Phase 1 work begins:
 | [#654](https://github.com/adinapoli/rusholme/issues/654) | Create `rhc-internal` boot package (magic types + primitive instances) | [#653](https://github.com/adinapoli/rusholme/issues/653), Phase 0 complete | :white_circle: |
 | [#655](https://github.com/adinapoli/rusholme/issues/655) | Create `base` boot package (pure Haskell standard library) | [#654](https://github.com/adinapoli/rusholme/issues/654) | :white_circle: |
 | [#656](https://github.com/adinapoli/rusholme/issues/656) | Shrink `known.zig` and `env.zig` to boot package names only | [#655](https://github.com/adinapoli/rusholme/issues/655), [#652](https://github.com/adinapoli/rusholme/issues/652) | :white_circle: |
-| [#837](https://github.com/adinapoli/rusholme/issues/837) | Milestone 1b: pre-install boot packages into rhc-store at build time | [#652](https://github.com/adinapoli/rusholme/issues/652) | :white_circle: |
+| [#837](https://github.com/adinapoli/rusholme/issues/837) | Milestone 1b: pre-install boot packages into rhc-store at build time | [#652](https://github.com/adinapoli/rusholme/issues/652) | :large_blue_circle: |
 
 #### Phase 3 — base as pure Haskell (stub)
 
@@ -696,17 +696,21 @@ These existing issues must be resolved before any Phase 1 work begins:
 | # | Issue | Deps | Status |
 |---|-------|------|--------|
 | [#658](https://github.com/adinapoli/rusholme/issues/658) | Epic: Phase 4 — Cabal compatibility (long-term north star) | Phase 3 complete | :white_circle: |
-| [#1029](https://github.com/adinapoli/rusholme/issues/1029) | rhc CLI: GHC-compatible query flags and driver invocation for Cabal | [#658](https://github.com/adinapoli/rusholme/issues/658) | :yellow_circle: |
-| [#1030](https://github.com/adinapoli/rusholme/issues/1030) | Cabal compatibility: `rhc` compiler flavour — patch, design doc and probe harness | [#658](https://github.com/adinapoli/rusholme/issues/658), [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :yellow_circle: |
+| [#1029](https://github.com/adinapoli/rusholme/issues/1029) | rhc CLI: GHC-compatible query flags and driver invocation for Cabal | [#658](https://github.com/adinapoli/rusholme/issues/658) | :green_circle: |
+| [#1030](https://github.com/adinapoli/rusholme/issues/1030) | Cabal compatibility: `rhc` compiler flavour — patch, design doc and probe harness | [#658](https://github.com/adinapoli/rusholme/issues/658), [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :green_circle: |
 | [#1032](https://github.com/adinapoli/rusholme/issues/1032) | GHC-compat driver: enforce package visibility and unit-id flags | [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :white_circle: |
 | [#1033](https://github.com/adinapoli/rusholme/issues/1033) | GHC-compat driver: inject -X extensions and chase --make imports transitively | [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :white_circle: |
 | [#1034](https://github.com/adinapoli/rusholme/issues/1034) | GHC-compat driver: honor -hidir/-hiedir/-stubdir and exclude boot artifacts | [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :white_circle: |
 | [#1035](https://github.com/adinapoli/rusholme/issues/1035) | GHC-compat driver: enforce -static and -w/-W* warnings; tighten flag classification | [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :white_circle: |
 | [#1036](https://github.com/adinapoli/rusholme/issues/1036) | GHC-compat driver: define CPP and C/asm/object input behavior | [#1029](https://github.com/adinapoli/rusholme/issues/1029) | :white_circle: |
-| [#1038](https://github.com/adinapoli/rusholme/issues/1038) | rhc pkg: implement GHC-pkg-compatible dump/init/update/register protocol | [#1030](https://github.com/adinapoli/rusholme/issues/1030), [#837](https://github.com/adinapoli/rusholme/issues/837) | :white_circle: |
+| [#1038](https://github.com/adinapoli/rusholme/issues/1038) | rhc pkg: implement GHC-pkg-compatible dump/init/update/register protocol | [#1030](https://github.com/adinapoli/rusholme/issues/1030), [#837](https://github.com/adinapoli/rusholme/issues/837) | :large_blue_circle: |
 | [#1039](https://github.com/adinapoli/rusholme/issues/1039) | Cabal RHC flavour: compile/validate patches and wire cabal-install | [#1029](https://github.com/adinapoli/rusholme/issues/1029), [#1030](https://github.com/adinapoli/rusholme/issues/1030), [#1038](https://github.com/adinapoli/rusholme/issues/1038), [#1040](https://github.com/adinapoli/rusholme/issues/1040) | :white_circle: |
 | [#1040](https://github.com/adinapoli/rusholme/issues/1040) | GHC-compat driver: support -clear-package-db/-global-package-db/-user-package-db | [#1029](https://github.com/adinapoli/rusholme/issues/1029), [#1030](https://github.com/adinapoli/rusholme/issues/1030) | :white_circle: |
 | [#1041](https://github.com/adinapoli/rusholme/issues/1041) | Cabal RHC flavour: library builds and package registration | [#1030](https://github.com/adinapoli/rusholme/issues/1030), [#1039](https://github.com/adinapoli/rusholme/issues/1039), [#1038](https://github.com/adinapoli/rusholme/issues/1038), [#1032](https://github.com/adinapoli/rusholme/issues/1032) | :white_circle: |
+| [#1044](https://github.com/adinapoli/rusholme/issues/1044) | Boot store follow-up: REPL cached boot loading design and ModIface import serialization | [#837](https://github.com/adinapoli/rusholme/issues/837), [#840](https://github.com/adinapoli/rusholme/issues/840) | :white_circle: |
+| [#1045](https://github.com/adinapoli/rusholme/issues/1045) | Boot-store policy: package version negotiation, duplicate-module handling and prefix-aware tests | [#837](https://github.com/adinapoli/rusholme/issues/837) | :white_circle: |
+| [#1047](https://github.com/adinapoli/rusholme/issues/1047) | rhc pkg follow-up: multi-instance UnitId mapping, locking and cache recache semantics | [#1038](https://github.com/adinapoli/rusholme/issues/1038) | :white_circle: |
+| [#1048](https://github.com/adinapoli/rusholme/issues/1048) | rhc pkg follow-up: remaining GHC-pkg commands, global DB layout unification and mixed-root policy | [#1038](https://github.com/adinapoli/rusholme/issues/1038) | :white_circle: |
 | [#920](https://github.com/adinapoli/rusholme/issues/920) | build.zig bootstrap step does not track boot .hs sources — stale rhc-store after editing lib/ | [#837](https://github.com/adinapoli/rusholme/issues/837) | :green_circle: |
 
 ---
