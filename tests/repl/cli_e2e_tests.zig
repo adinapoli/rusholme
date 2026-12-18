@@ -1071,6 +1071,11 @@ test "cli e2e: ghc compat query flags" {
     try expectContains(options.stdout, "-package-db\n");
     try expectContains(options.stdout, "-no-global-package-db\n");
     try expectContains(options.stdout, "-c\n");
+    try expectContains(options.stdout, "-XHaskell2010\n");
+    try expectContains(options.stdout, "-XNoImplicitPrelude\n");
+    try expectContains(options.stdout, "-XOverloadedStrings\n");
+    try expectContains(options.stdout, "-XScopedTypeVariables\n");
+    try expectContains(options.stdout, "-XTypeApplications\n");
     try testing.expectEqualStrings("", options.stderr);
 }
 
@@ -1849,6 +1854,136 @@ test "cli e2e: ghc compat rejects unsupported codegen flags" {
     try testing.expectEqual(process.Child.Term{ .exited = 1 }, ext.term);
     try expectContains(ext.stderr, "unsupported language extension");
     try expectContains(ext.stderr, "-XArrows");
+    try expectContains(ext.stderr, "supported extensions are");
+    try expectContains(ext.stderr, "-XHaskell2010");
+    try expectContains(ext.stderr, "-XNoImplicitPrelude");
+    try expectContains(ext.stderr, "-XTypeApplications");
+}
+
+test "cli e2e: ghc compat -XNoImplicitPrelude requires explicit Prelude import" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+
+    // GHC: `ghc -XNoImplicitPrelude` suppresses the implicit Prelude, so
+    // `putStrLn` is out of scope until the module imports Prelude itself.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data =
+        \\module Main where
+        \\
+        \\main :: IO ()
+        \\main = putStrLn "no-implicit-prelude"
+        \\
+        ,
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    const denied_bin = try std.fs.path.join(allocator, &.{ dir, "denied-bin" });
+
+    const denied = try runRhc(allocator, &.{ "--make", "-XNoImplicitPrelude", main_path, "-o", denied_bin });
+    defer denied.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, denied.term);
+    try expectContains(denied.stderr, "putStrLn");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "denied-bin", .{}));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data =
+        \\module Main where
+        \\
+        \\import Prelude
+        \\
+        \\main :: IO ()
+        \\main = putStrLn "no-implicit-prelude-ok"
+        \\
+        ,
+    });
+    const allowed_bin = try std.fs.path.join(allocator, &.{ dir, "allowed-bin" });
+    const allowed = try runRhc(allocator, &.{ "--make", "-XNoImplicitPrelude", main_path, "-o", allowed_bin });
+    defer allowed.deinit(allocator);
+    if (allowed.term.exited != 0) {
+        std.debug.print("rhc -XNoImplicitPrelude build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ allowed.term, allowed.stdout, allowed.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    const run = try runProgram(allocator, allowed_bin);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("no-implicit-prelude-ok\n", run.stdout);
+}
+
+test "cli e2e: ghc compat -XTypeApplications and -XHaskell2010 edition ordering" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data =
+        \\module Main where
+        \\
+        \\main :: IO ()
+        \\main = putStrLn "type-applications-ok"
+        \\
+        ,
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+
+    // GHC advertises TypeApplications in --supported-languages; passing
+    // `-XTypeApplications` must be accepted for a pragma-less module.
+    const type_apps_bin = try std.fs.path.join(allocator, &.{ dir, "type-apps-bin" });
+    const type_apps = try runRhc(allocator, &.{ "--make", "-XTypeApplications", main_path, "-o", type_apps_bin });
+    defer type_apps.deinit(allocator);
+    if (type_apps.term.exited != 0) {
+        std.debug.print("rhc -XTypeApplications build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ type_apps.term, type_apps.stdout, type_apps.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run_type_apps = try runProgram(allocator, type_apps_bin);
+    defer run_type_apps.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run_type_apps.term);
+    try testing.expectEqualStrings("type-applications-ok\n", run_type_apps.stdout);
+
+    // GHC keeps explicit -X flags regardless of where -XHaskell2010 appears:
+    // -XNoImplicitPrelude before or after the edition flag still excludes the
+    // implicit Prelude, so pragma-less putStrLn is rejected.
+    const edition_first_bin = try std.fs.path.join(allocator, &.{ dir, "edition-first-bin" });
+    const edition_first = try runRhc(allocator, &.{
+        "--make",
+        "-XHaskell2010",
+        "-XNoImplicitPrelude",
+        "-XHaskell2010",
+        main_path,
+        "-o",
+        edition_first_bin,
+    });
+    defer edition_first.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, edition_first.term);
+    try expectContains(edition_first.stderr, "putStrLn");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "edition-first-bin", .{}));
+
+    const edition_last_bin = try std.fs.path.join(allocator, &.{ dir, "edition-last-bin" });
+    const edition_last = try runRhc(allocator, &.{
+        "--make",
+        "-XNoImplicitPrelude",
+        "-XHaskell2010",
+        main_path,
+        "-o",
+        edition_last_bin,
+    });
+    defer edition_last.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, edition_last.term);
+    try expectContains(edition_last.stderr, "putStrLn");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "edition-last-bin", .{}));
 }
 
 test "cli e2e: ghc compat enforces package visibility with -hide-all-packages" {

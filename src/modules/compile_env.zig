@@ -196,6 +196,13 @@ pub const CompileEnv = struct {
     /// policy.
     package_selection: package_db.Selection = .{},
 
+    /// CLI `-X` language extensions applied to every module parsed in this
+    /// session (#1033).  Seeded into each module's `language_extensions`
+    /// before its source `LANGUAGE` pragmas are unioned on top, so
+    /// `NoImplicitPrelude` suppresses implicit Prelude injection for
+    /// pragma-less modules while explicit `import Prelude` still works.
+    default_extensions: std.EnumSet(ast_mod.LanguageExtension) = std.EnumSet(ast_mod.LanguageExtension).initEmpty(),
+
     // ── Lifecycle ─────────────────────────────────────────────────────────
 
     /// Create an empty compilation session with no package-database paths.
@@ -216,6 +223,7 @@ pub const CompileEnv = struct {
             .cached_bc_paths = .{},
             .package_dbs = &.{},
             .package_selection = .{},
+            .default_extensions = std.EnumSet(ast_mod.LanguageExtension).initEmpty(),
         };
     }
 
@@ -593,7 +601,9 @@ pub const CompileEnv = struct {
             var layout = layout_mod.LayoutProcessor.init(self.alloc, &lexer);
             layout.setDiagnostics(&self.diags);
 
-            var parser = parser_mod.Parser.init(self.alloc, &layout, &self.diags) catch return null;
+            var parser = parser_mod.Parser.initWithOptions(self.alloc, &layout, &self.diags, .{
+                .default_extensions = self.default_extensions,
+            }) catch return null;
             break :blk parser.parseModule() catch return null;
         };
         if (self.diags.hasErrors()) return null;
@@ -832,6 +842,8 @@ pub const SourceModule = struct {
 pub const CompileOptions = struct {
     /// Package visibility and unit-id selection from the driver.
     package_selection: package_db.Selection = .{},
+    /// CLI `-X` language extensions unioned with each module's pragmas (#1033).
+    language_extensions: std.EnumSet(ast_mod.LanguageExtension) = std.EnumSet(ast_mod.LanguageExtension).initEmpty(),
 };
 
 /// Result of a whole-program compilation session.
@@ -904,6 +916,7 @@ pub fn compileProgramWithOptions(
     var env = CompileEnv.init(alloc);
     env.package_dbs = package_dbs;
     env.package_selection = options.package_selection;
+    env.default_extensions = options.language_extensions;
     errdefer env.deinit();
 
     const invalid_span = span_mod.SourceSpan.init(
@@ -979,7 +992,9 @@ pub fn compileProgramWithOptions(
         layout.setDiagnostics(&mod_diags);
 
         const parsed: ?ast_mod.Module = blk: {
-            var parser = parser_mod.Parser.init(alloc, &layout, &mod_diags) catch break :blk null;
+            var parser = parser_mod.Parser.initWithOptions(alloc, &layout, &mod_diags, .{
+                .default_extensions = env.default_extensions,
+            }) catch break :blk null;
             break :blk parser.parseModule() catch null;
         };
 
@@ -2687,6 +2702,92 @@ test "compileSingle: NoImplicitPrelude still allows wired-in types and construct
 
     _ = try env.compileSingle("WiredIn", source, 1, null);
     try testing.expect(!env.diags.hasErrors());
+}
+
+test "compileSingle: CLI NoImplicitPrelude suppresses Prelude injection (#1033)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var env = CompileEnv.init(alloc);
+    defer env.deinit();
+    env.default_extensions.insert(.NoImplicitPrelude);
+
+    const denied_source =
+        \\module NoPreludeFns where
+        \\
+        \\main :: IO ()
+        \\main = putStrLn "hello"
+        \\
+    ;
+    _ = try env.compileSingle("NoPreludeFns", denied_source, 1, null);
+    try testing.expect(env.diags.hasErrors());
+
+    var allowed_env = CompileEnv.init(alloc);
+    defer allowed_env.deinit();
+    allowed_env.default_extensions.insert(.NoImplicitPrelude);
+    const allowed_source =
+        \\module ExplicitPrelude where
+        \\
+        \\import Prelude (IO, putStrLn)
+        \\
+        \\main :: IO ()
+        \\main = putStrLn "hello"
+        \\
+    ;
+    _ = try allowed_env.compileSingle("ExplicitPrelude", allowed_source, 1, null);
+    try testing.expect(!allowed_env.diags.hasErrors());
+}
+
+test "compileProgramWithOptions: CLI NoImplicitPrelude and pragma union (#1033)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude where
+        \\dummy :: Char
+        \\dummy = 'x'
+        \\
+    ;
+    const denied_main =
+        \\module Main where
+        \\main :: IO ()
+        \\main = putStrLn "denied"
+        \\
+    ;
+    const allowed_main =
+        \\{-# LANGUAGE OverloadedStrings #-}
+        \\module Main where
+        \\import Prelude (IO, putStrLn)
+        \\main :: IO ()
+        \\main = putStrLn "allowed"
+        \\
+    ;
+
+    var cli_exts = std.EnumSet(ast_mod.LanguageExtension).initEmpty();
+    cli_exts.insert(.NoImplicitPrelude);
+
+    var denied = try compileProgramWithOptions(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = denied_main, .file_id = 2 },
+    }, &.{}, .{ .language_extensions = cli_exts });
+    defer denied.env.deinit();
+    try testing.expect(denied.result.had_errors);
+    try testing.expect(denied.env.parsed_modules.get("Main").?.imports.len == 0);
+    try testing.expect(denied.env.parsed_modules.get("Main").?.language_extensions.contains(.NoImplicitPrelude));
+
+    var allowed = try compileProgramWithOptions(alloc, io, &.{
+        .{ .module_name = "Prelude", .source = prelude_src, .file_id = 1 },
+        .{ .module_name = "Main", .source = allowed_main, .file_id = 2 },
+    }, &.{}, .{ .language_extensions = cli_exts });
+    defer allowed.env.deinit();
+    try testing.expect(!allowed.result.had_errors);
+    const parsed = allowed.env.parsed_modules.get("Main").?;
+    try testing.expect(parsed.language_extensions.contains(.NoImplicitPrelude));
+    try testing.expect(parsed.language_extensions.contains(.OverloadedStrings));
 }
 
 // ── .rhi cache integration tests ─────────────────────────────────────────

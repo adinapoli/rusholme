@@ -44,9 +44,21 @@ pub const ParseError = error{
 /// consumption helpers, and error recovery. Parse methods return AST nodes
 /// or `ParseError`.
 pub const Parser = struct {
+    /// Options that configure how a parser instance interprets source.
+    ///
+    /// `default_extensions` are treated as if they were the first
+    /// `{-# LANGUAGE ... #-}` pragmas in every module parsed by this
+    /// instance: the module's `language_extensions` set is seeded with them
+    /// and file pragmas are unioned on top.  This is how CLI `-X` flags are
+    /// injected into the parser without mutating module source.
+    pub const ParseOptions = struct {
+        default_extensions: std.EnumSet(ast_mod.LanguageExtension) = std.EnumSet(ast_mod.LanguageExtension).initEmpty(),
+    };
+
     allocator: std.mem.Allocator,
     layout: *LayoutProcessor,
     diagnostics: *DiagnosticCollector,
+    parse_options: ParseOptions = .{},
 
     /// Lookahead buffer. Tokens are pulled from the layout processor
     /// on demand and buffered here for arbitrary lookahead.
@@ -105,10 +117,22 @@ pub const Parser = struct {
         layout: *LayoutProcessor,
         diagnostics: *DiagnosticCollector,
     ) ParseError!Parser {
+        return initWithOptions(allocator, layout, diagnostics, .{});
+    }
+
+    /// Create a parser with explicit options (e.g. default extensions
+    /// injected by the driver).
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        layout: *LayoutProcessor,
+        diagnostics: *DiagnosticCollector,
+        options: ParseOptions,
+    ) ParseError!Parser {
         var parser = Parser{
             .allocator = allocator,
             .layout = layout,
             .diagnostics = diagnostics,
+            .parse_options = options,
             .last_span = SourceSpan.init(
                 SourcePos.init(1, 1, 1),
                 SourcePos.init(1, 1, 1),
@@ -688,7 +712,7 @@ pub const Parser = struct {
 
         var module_name: []const u8 = "Main";
         var exports: ?[]const ast_mod.ExportSpec = null;
-        var language_extensions = std.EnumSet(ast_mod.LanguageExtension).initEmpty();
+        var language_extensions = self.parse_options.default_extensions;
 
         // Parse any leading pragmas BEFORE the module keyword.
         // In Haskell, {-# LANGUAGE ... #-} may appear at the very top of the file.
@@ -5001,13 +5025,21 @@ test "expr: nested lists with trailing commas" {
 
 // ── Class, Instance, Deriving, GADT tests (Issue #33) ────────────────────
 
-/// Helper: parse a module from source text
+/// Helper: parse a module from source text with default parser options.
 fn parseTestModule(allocator: std.mem.Allocator, source: []const u8) !ast_mod.Module {
+    return parseTestModuleWithOptions(allocator, source, .{});
+}
+
+fn parseTestModuleWithOptions(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    options: Parser.ParseOptions,
+) !ast_mod.Module {
     var lexer = Lexer.init(allocator, source, 1);
     var layout = LayoutProcessor.init(allocator, &lexer);
     var diags = DiagnosticCollector.init();
     layout.setDiagnostics(&diags);
-    var parser = Parser.init(allocator, &layout, &diags) catch |err| switch (err) {
+    var parser = Parser.initWithOptions(allocator, &layout, &diags, options) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM in parseTestModule"),
         error.UnexpectedToken, error.UnexpectedEOF, error.InvalidSyntax => @panic("parse error in parseTestModule"),
     };
@@ -6021,6 +6053,54 @@ test "parseLangPragma: no pragmas yields empty EnumSet" {
         \\x = 1
     );
     try std.testing.expectEqual(@as(usize, 0), mod.language_extensions.count());
+}
+
+test "ParseOptions: default extensions seed module language_extensions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var defaults = std.EnumSet(ast_mod.LanguageExtension).initEmpty();
+    defaults.insert(.NoImplicitPrelude);
+    defaults.insert(.TypeApplications);
+    const mod = try parseTestModuleWithOptions(allocator,
+        \\module M where
+        \\x = 1
+    , .{ .default_extensions = defaults });
+    try std.testing.expect(mod.language_extensions.contains(.NoImplicitPrelude));
+    try std.testing.expect(mod.language_extensions.contains(.TypeApplications));
+    try std.testing.expect(!mod.language_extensions.contains(.OverloadedStrings));
+}
+
+test "ParseOptions: default extensions union with LANGUAGE pragmas" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var defaults = std.EnumSet(ast_mod.LanguageExtension).initEmpty();
+    defaults.insert(.NoImplicitPrelude);
+    const mod = try parseTestModuleWithOptions(allocator,
+        \\{-# LANGUAGE TypeApplications #-}
+        \\module M where
+        \\x = 1
+    , .{ .default_extensions = defaults });
+    try std.testing.expect(mod.language_extensions.contains(.NoImplicitPrelude));
+    try std.testing.expect(mod.language_extensions.contains(.TypeApplications));
+}
+
+test "ParseOptions: default NoImplicitPrelude recorded without pragma" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var defaults = std.EnumSet(ast_mod.LanguageExtension).initEmpty();
+    defaults.insert(.NoImplicitPrelude);
+    const mod = try parseTestModuleWithOptions(allocator,
+        \\module M where
+        \\x = 1
+    , .{ .default_extensions = defaults });
+    try std.testing.expect(mod.language_extensions.contains(.NoImplicitPrelude));
+    try std.testing.expectEqual(@as(usize, 1), mod.language_extensions.count());
 }
 
 // ============================================================================

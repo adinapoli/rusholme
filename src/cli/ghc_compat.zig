@@ -34,9 +34,13 @@
 //!   metadata.  `-c` is compile-only: it sets `--no-link`, emits per-module
 //!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
 //!   not produce an executable, and rejects `-o`.
-//! - Unsupported codegen/link flags and `-X<Extension>` flags other than
-//!   `-XHaskell2010` are rejected with explicit diagnostics rather than
-//!   silently ignored.
+//! - Unsupported codegen/link flags and unrecognised `-X<Extension>` flags
+//!   are rejected with explicit diagnostics rather than silently ignored.
+//!   `-XHaskell2010` selects the Haskell 2010 baseline without clearing
+//!   explicit `-X<Name>` extension flags (matching GHC language-edition
+//!   semantics); every `ast.LanguageExtension` advertised by
+//!   `--supported-languages` is accepted as `-X<Name>`. CLI extensions are
+//!   unioned into every source module parsed for the invocation.
 //!
 //! Deliberately deferred (parsed and recorded, not yet enforced):
 //! - package-DB stack flags control package-database artifact lookup and feed
@@ -44,8 +48,8 @@
 //!   are still present even with an empty stack (including after
 //!   `-clear-package-db`/`-no-global-package-db`), though home imports of
 //!   hidden package-owned boot modules are rejected by #1032.
-//! - CLI `-X` injection into `CompileEnv` and transitive `--make` import
-//!   chasing, tracked in: https://github.com/adinapoli/rusholme/issues/1033
+//! - transitive `--make` import chasing over `-i` paths,
+//!   tracked in: https://github.com/adinapoli/rusholme/issues/1033
 //! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
 //!   artifact exclusion, tracked in: https://github.com/adinapoli/rusholme/issues/1034
 //! - `-static`, `-w`/`-W*` enforcement and precise `-f*` flag classification,
@@ -254,6 +258,15 @@ pub fn formatSupportedLanguages(allocator: Allocator) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Comma-separated list of every `-X` spelling accepted on the command line.
+const supported_extension_flags = blk: {
+    var list: []const u8 = "-XHaskell2010";
+    for (std.meta.fields(ast.LanguageExtension)) |field| {
+        list = list ++ ", -X" ++ field.name;
+    }
+    break :blk list;
+};
+
 const show_options = [_][]const u8{
     "--numeric-version",
     "--info",
@@ -289,7 +302,6 @@ const show_options = [_][]const u8{
     "-i",
     "-I",
     "-optP",
-    "-XHaskell2010",
     "-fbuilding-cabal-package",
     "-Wmissing-home-modules",
     "-w",
@@ -304,6 +316,12 @@ pub fn formatShowOptions(allocator: Allocator) error{OutOfMemory}![]u8 {
     errdefer out.deinit(allocator);
     for (show_options) |opt| {
         try out.appendSlice(allocator, opt);
+        try out.append(allocator, '\n');
+    }
+    try out.appendSlice(allocator, "-XHaskell2010\n");
+    inline for (std.meta.fields(ast.LanguageExtension)) |field| {
+        try out.appendSlice(allocator, "-X");
+        try out.appendSlice(allocator, field.name);
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
@@ -649,6 +667,11 @@ pub const DriverOptions = struct {
     include_dirs: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
     opt_p: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
     haskell2010: bool = false,
+    /// CLI `-X<Name>` extensions collected across the invocation.
+    /// `-XHaskell2010` selects the language edition without clearing
+    /// explicitly requested extensions (matching GHC).  These are unioned
+    /// with each module's source `LANGUAGE` pragmas by the parser (#1033).
+    language_extensions: std.EnumSet(ast.LanguageExtension) = std.EnumSet(ast.LanguageExtension).initEmpty(),
     warnings_suppressed: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     warning_flags: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     static_linking: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
@@ -790,6 +813,8 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
             continue;
         }
         if (std.mem.eql(u8, arg, "-XHaskell2010")) {
+            // Selecting a language edition does not clear explicitly requested
+            // `-X` extensions in GHC, regardless of flag order.
             opts.haskell2010 = true;
             continue;
         }
@@ -877,7 +902,12 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
         }
 
         if (std.mem.startsWith(u8, arg, "-X")) {
-            return failDriver(allocator, "rhc: unsupported language extension '{s}': only -XHaskell2010 is supported", .{arg});
+            const ext_name = arg[2..];
+            if (std.meta.stringToEnum(ast.LanguageExtension, ext_name)) |ext| {
+                opts.language_extensions.insert(ext);
+                continue;
+            }
+            return failDriver(allocator, "rhc: unsupported language extension '{s}': supported extensions are " ++ supported_extension_flags, .{arg});
         }
         if (std.mem.startsWith(u8, arg, "-Wl")) {
             return failDriver(allocator, "rhc: unsupported codegen-changing flag '{s}': external linker options are not supported", .{arg});
@@ -1423,6 +1453,7 @@ test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
     try expectStringsEqual(&.{"base-4.0"}, opts.package_ids);
     try expectStringsEqual(&.{"bytestring"}, opts.packages);
     try testing.expect(opts.haskell2010);
+    try testing.expectEqual(@as(usize, 0), opts.language_extensions.count());
     try testing.expect(opts.package_env_clear);
     try testing.expectEqual(@as(?u8, 0), opts.verbosity);
     try testing.expectEqual(Jobs{ .n = 4 }, opts.jobs.?);
@@ -1962,7 +1993,72 @@ test "ghc_compat: parseDriverArgs rejects unsupported codegen and language flags
     }
 
     try expectParseError(alloc, &.{ "-XArrows", "Main.hs" }, &.{ "unsupported language extension", "-XHaskell2010", "-XArrows" });
+    try expectParseError(alloc, &.{ "-X", "Main.hs" }, &.{ "unsupported language extension", "-XHaskell2010", "'-X'" });
+    try expectParseError(alloc, &.{ "-XNoSuchExtension", "Main.hs" }, &.{ "unsupported language extension", "-XNoSuchExtension" });
+    try expectParseError(alloc, &.{ "-XTypeapplications", "Main.hs" }, &.{ "unsupported language extension", "-XTypeapplications" });
     try expectParseError(alloc, &.{ "--frobnicate", "Main.hs" }, &.{ "unsupported option", "--frobnicate" });
+}
+
+test "ghc_compat: parseDriverArgs accepts every advertised -X language extension" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    inline for (std.meta.fields(ast.LanguageExtension)) |field| {
+        const flag = "-X" ++ field.name;
+        const opts = try expectParseOk(alloc, &.{ flag, "Main.hs" });
+        const ext = std.meta.stringToEnum(ast.LanguageExtension, field.name).?;
+        try testing.expect(opts.language_extensions.contains(ext));
+        try testing.expectEqual(@as(usize, 1), opts.language_extensions.count());
+        try testing.expect(!opts.haskell2010);
+    }
+}
+
+test "ghc_compat: parseDriverArgs -X ordering, edition and idempotence" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const repeated = try expectParseOk(alloc, &.{
+        "-XTypeApplications",
+        "-XNoImplicitPrelude",
+        "-XTypeApplications",
+        "Main.hs",
+    });
+    try testing.expect(repeated.language_extensions.contains(.TypeApplications));
+    try testing.expect(repeated.language_extensions.contains(.NoImplicitPrelude));
+    try testing.expectEqual(@as(usize, 2), repeated.language_extensions.count());
+
+    // GHC keeps explicit -X flags regardless of where -XHaskell2010 appears.
+    const edition_after = try expectParseOk(alloc, &.{
+        "-XNoImplicitPrelude",
+        "-XOverloadedStrings",
+        "-XHaskell2010",
+        "-XTypeApplications",
+        "Main.hs",
+    });
+    try testing.expect(edition_after.haskell2010);
+    try testing.expect(edition_after.language_extensions.contains(.NoImplicitPrelude));
+    try testing.expect(edition_after.language_extensions.contains(.OverloadedStrings));
+    try testing.expect(edition_after.language_extensions.contains(.TypeApplications));
+    try testing.expectEqual(@as(usize, 3), edition_after.language_extensions.count());
+
+    const before_and_after = try expectParseOk(alloc, &.{
+        "-XHaskell2010",
+        "-XNoImplicitPrelude",
+        "-XHaskell2010",
+        "Main.hs",
+    });
+    try testing.expect(before_and_after.haskell2010);
+    try testing.expect(before_and_after.language_extensions.contains(.NoImplicitPrelude));
+    try testing.expectEqual(@as(usize, 1), before_and_after.language_extensions.count());
+
+    const edition_only = try expectParseOk(alloc, &.{
+        "-XHaskell2010",
+        "Main.hs",
+    });
+    try testing.expect(edition_only.haskell2010);
+    try testing.expectEqual(@as(usize, 0), edition_only.language_extensions.count());
 }
 
 test "ghc_compat: resolveInputs resolves files and modules over import path" {
@@ -2236,7 +2332,16 @@ test "ghc_compat: handleQuery --show-options and -package-env=- tolerance" {
     try testing.expect(std.mem.indexOf(u8, output, "-no-user-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-no-global-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-c\n") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "-XHaskell2010\n") != null);
+    const supported = try formatSupportedLanguages(alloc);
+    var supported_lines = std.mem.splitScalar(u8, supported, '\n');
+    while (supported_lines.next()) |name| {
+        if (name.len == 0) continue;
+        const option = try std.fmt.allocPrint(alloc, "-X{s}\n", .{name});
+        try testing.expect(std.mem.indexOf(u8, output, option) != null);
+    }
+    inline for (std.meta.fields(ast.LanguageExtension)) |field| {
+        try testing.expect(std.mem.indexOf(u8, output, "-X" ++ field.name ++ "\n") != null);
+    }
     try testing.expect(std.mem.indexOf(u8, output, "--info\n") != null);
 
     try expectQueryOutput(alloc, &.{ "-package-env=-", "--show-options" }, ctx, output);
