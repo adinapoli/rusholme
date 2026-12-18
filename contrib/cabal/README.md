@@ -159,23 +159,96 @@ full build/golden/invocation logs to
 Golden validation result (2026-12-18): `validate-golden.sh 3.16 --no-network`
 passes against GHC 9.12.2 / cabal-install 3.16.1.0 and `rhc 0.1.0`
 (`rhc-cabal-golden: PASS`; zero warnings in patched modules and the golden
-package). Rebuilding `cabal-install` and an end-to-end `cabal build`
-(slice C), residual GHC-version guards (slice D), and a path-filtered CI job /
-upstream Cabal test suite (slice E) remain follow-ups under #1039.
+package).
+
+### End-to-end cabal-install rebuild (sub-step C of #1039)
+
+`contrib/cabal/validate-e2e.sh` rebuilds `cabal-install` 3.16.1.0 against the
+locally patched `Cabal-syntax` + `Cabal` libraries and runs a real
+`cabal build` of the fixture package `contrib/cabal/e2e/`
+(`rhc-cabal-e2e.cabal` + `app/Main.hs`) with `compiler: rhc` and
+`with-compiler: <logging wrappers>`. The fixture depends on the boot store's
+`base-0.1.0`.
+
+```bash
+# Prerequisite: zig build (or pass --rhc /path/to/rhc)
+contrib/cabal/validate-e2e.sh 3.16 --no-network
+
+# Keep the patched Cabal tree, rebuild logs, fixture workdir and wrapper log
+contrib/cabal/validate-e2e.sh 3.16 --no-network --keep-work
+
+# Explicit rhc binary
+contrib/cabal/validate-e2e.sh --no-network --rhc ./zig-out/bin/rhc
+```
+
+The script materialises pristine `Cabal-v3.16.1.0` from cached hypha sources
+(or the GitHub tag tarball without `--no-network`), applies
+`rhc-flavour-3.16.patch`, copies the third-party sources needed for the
+`cabal-install` closure from `$HYPHA_SOURCE_DIR` (the original seven packages
+plus `cryptohash-sha256-0.11.102.1`, `tar-0.7.1.0` and
+`directory-ospath-streaming-0.3`, allowing `cryptohash-sha256:base/bytestring`
+and pinning `network`, `unordered-containers` and `file-io` to the versions
+present in the local cabal store), and writes a rebuild `cabal.project` with
+`allow-newer`, `-native-dns` disabled for `cabal-install` and
+`+Cabal-syntax` enabled for `hackage-security`. The host rebuild uses an
+isolated `CABAL_DIR` whose `store-dir` is the read-only host store and whose
+`remote-repo-cache` symlinks the host's `01-index.*` cache files; no store
+entries or cache files are modified. Offline prerequisites are a populated
+`~/.cabal/store` and package index cache (`HOST_CABAL_STORE` /
+`HOST_CABAL_INDEX` override), in addition to the hypha sources.
+
+The rebuilt binary is then used to build `exe:rhc-cabal-e2e` under a separate
+isolated `CABAL_DIR` and a logging `rhc` wrapper with `RHC_PACKAGE_PATH` and
+`GHC_PACKAGE_PATH` stripped. The script asserts:
+
+- the rebuild planned local inplace `Cabal-syntax`, `Cabal` and
+  `cabal-install` (no `requires download & build` entries) and reports no
+  warnings in patched modules;
+- wrapper invocations include the RHC probes (`--numeric-version`,
+  `-package-env=- --supported-languages`, `-package-env=- --info`,
+  `--print-global-package-db`, `--print-libdir`), `pkg dump --global -v0`,
+  `pkg init` (exercising the `Register.createPackageDB` RHC arm), and a
+  `--make` driver call with `-o`, `-this-unit-id` and `-package-id base-0.1.0`;
+- no `Setup.hs` compilation occurs (Cabal uses the internal Setup method for
+  `build-type: Simple`);
+- the built executable exits 0 and its stdout (`rhc-cabal-e2e\n`) equals a
+  host-GHC-compiled reference binary.
+
+`GHC`, `CABAL`, `RHC` (default `<repo>/zig-out/bin/rhc`), `JOBS`,
+`HYPHA_SOURCE_DIR`, `HOST_CABAL_STORE` and `HOST_CABAL_INDEX` are resolved like
+`validate-golden.sh`; missing executables, an absent RHC boot store, bad
+arguments or missing host store/index prerequisites exit 2, while patch,
+source, rebuild, fixture-build and assertion failures exit 1 with logs saved
+to `$TMPDIR/cabal-rhc-validate-e2e.log` and no `PASSED` line. The workdir is
+removed unless `--keep-work` is given; `--version` prints the script version.
+
+End-to-end validation result (2026-12-18): `validate-e2e.sh 3.16 --no-network`
+passes against GHC 9.12.2 / cabal-install 3.16.1.0 and `rhc 0.1.0`:
+rebuild `cabal-install` succeeded inplace, `cabal build` with `compiler: rhc`
+produced the fixture executable, and its output matched the GHC reference.
+The fixture build exercised `Register.hs`'s RHC arms for
+`createPackageDB`/`initPackageDB` and `withHcPkg` via `rhc pkg init` and
+`rhc pkg dump --package-db=...`. Residual GHC-version guards (slice D),
+CI/full Cabal tests (slice E), and review follow-ups #1062 (empty-patch
+validator guard) and #1069 (golden cleanup) remain open.
 
 ## Hunk map
 
-Both patches touch the same eleven files; 3.14 has fewer hunks in `Configure.hs`
-(only `configCompilerEx` exists there) and keeps its `HaskellSuite` dispatch.
+Both patches touch the same thirteen files; 3.14 has fewer hunks in
+`Configure.hs` (only `configCompilerEx` exists there) and keeps its
+`HaskellSuite` dispatch (and lacks `gppProgram` in
+`GHC/Internal.configureToolchain`).
 
 | File | Change |
 |---|---|
 | `Cabal-syntax/src/Distribution/Compiler.hs` | Add `RHC` constructor to `CompilerFlavor`, `classifyCompilerFlavor "rhc" == RHC`, pretty prints as `rhc`, added to `knownCompilerFlavors`. |
-| `Cabal/src/Distribution/Simple/RHC.hs` (new) | `configure`, `configureCompiler` (probes `--numeric-version`, `--supported-languages`, `--info` via `GHC.Internal`; constant `compilerLanguages = [(Haskell2010, "-XHaskell2010")]`; `compilerCompat = []`; `AbiTag` from `Project Unit Id` using the 3.14 `stripPrefix` or 3.16 `stripCommonPrefix` idiom), `compilerProgramDb` (specialises `rhcPkgProgram` to the configured `rhc` executable via `rhcPkgProgramFor`, configures tools, registers the configured `rhc` in the `ghcProgram` slot for shared build plumbing), `getInstalledPackages` / `getPackageDBContents` over `HcPkg` using `rhcHcPkgInfo` (skips `UserPackageDB`), RHC-specific `getInstalledPackagesMonitorFiles` (global via `--print-global-package-db`, specific path, no user-DB file), and re-exports `rhcProgram`, `rhcPkgProgram`, `rhcImplInfo`. |
+| `Cabal/src/Distribution/Simple/RHC.hs` (new) | `configure`, `configureCompiler` (probes `--numeric-version`, `--supported-languages`, `--info` via `GHC.Internal`; constant `compilerLanguages = [(Haskell2010, "-XHaskell2010")]`; `compilerCompat = []`; `AbiTag` from `Project Unit Id` using the 3.14 `stripPrefix` or 3.16 `stripCommonPrefix` idiom), `compilerProgramDb` (specialises `rhcPkgProgram` to the configured `rhc` executable via `rhcPkgProgramFor`, configures tools through `GHC.Internal.configureToolchainForRHC` so no C probe is run through `rhc`, registers the configured `rhc` in the `ghcProgram` slot for shared build plumbing), `getInstalledPackages` / `getPackageDBContents` over `HcPkg` using `rhcHcPkgInfo` (skips `UserPackageDB`), RHC-specific `getInstalledPackagesMonitorFiles` (global via `--print-global-package-db`, specific path, no user-DB file), and exports `rhcProgram`, `rhcPkgProgram`, `rhcImplInfo`, `rhcHcPkgInfo`. |
 | `Cabal/src/Distribution/Simple/Program/Builtin.hs` | Define and register `rhcProgram` (`--numeric-version`, post-conf unconditionally prepends `-package-env=-`) and `rhcPkgProgram` (key `rhc-pkg`, post-conf prepends the `pkg` subcommand) in `builtinPrograms`, so `--with-rhc`, `--with-rhc-pkg`, `--with-compiler` and `--with-hc-pkg` are honoured and `restoreProgramDb` retains them. |
 | `Cabal/src/Distribution/Simple/Program.hs` | Re-export `rhcProgram` and `rhcPkgProgram`. |
 | `Cabal/src/Distribution/Simple/Configure.hs` | `RHC` arms in `getInstalledPackages`, `getPackageDBContents`, `getInstalledPackagesMonitorFiles` (calls `RHC.getInstalledPackagesMonitorFiles`), `configCompilerEx`, and (3.16 only) `configCompiler` / `configCompilerProgDb`. |
 | `Cabal/src/Distribution/Simple/GHC/ImplInfo.hs` | Export constant `rhcImplInfo` (version-independent; `supportsHaskell2010 = True`, `reportsNoExt = False`, `flagWarnMissingHomeModules = True`, `unitIdForExes = True`, all other capability booleans `False`) and add the `RHC` case to `getImplInfo`. |
+| `Cabal/src/Distribution/Simple/GHC/Internal.hs` | Factor `configureToolchain` through `configureToolchainImpl probeLdX` and export `configureToolchainForRHC` (`probeLdX = False`), skipping the `ld -x` probe that compiles and links a C file via the Haskell compiler; RHC's `-c` is Haskell compile-only and cannot run that C probe. |
+| `Cabal/src/Distribution/Simple/Register.hs` | Import `Distribution.Simple.RHC`; add `RHC` arms to `createPackageDB` (`HcPkg.init (RHC.rhcHcPkgInfo progdb) ...`) and `withHcPkg` (`f (RHC.rhcHcPkgInfo progdb)`); keep `registerPackage` explicitly unsupported for `RHC` with the #1041 registration follow-up comment. |
 | `Cabal/src/Distribution/Simple/Program/GHC.hs` | Allow `RHC` in the `renderGhcOptions` flavour guard so GHC-style option rendering can be reused. |
 | `Cabal/src/Distribution/Simple/Compiler.hs` | `ghcSupported` accepts `RHC` (`--info` capability properties, not version-gated). |
 | `Cabal/src/Distribution/Simple/Build.hs` | `flavorToProgram RHC = Just rhcProgram`; `buildExe RHC` routes to `GHC.buildExe` (shared executable builder); `buildLib RHC` explicitly fails with `BuildingNotSupportedWithCompiler` (library builds deferred to #1041). |
@@ -191,7 +264,8 @@ the complementary polarity.
 
 ## Status
 
-- **Compile-validated (sub-step A of #1039) and golden-validated (sub-step B
+- **Compile-validated (sub-step A of #1039), golden-validated (sub-step B
+  of #1039) and end-to-end validated with rebuilt `cabal-install` (sub-step C
   of #1039).** Both patches apply cleanly to pristine tag checkouts
   (`patch --dry-run -p1` plus applied-tree `cmp`) and build patched
   `Cabal-syntax` + `Cabal` libraries under GHC 9.12.2 / cabal-install
@@ -199,14 +273,19 @@ the complementary polarity.
   driver (`contrib/cabal/golden/`, run by `validate-golden.sh`) also passes
   against patched 3.16.1.0 and `rhc 0.1.0`, covering flavour/impl-info/
   rendering, configure/probe results, package-DB readback/monitor files,
-  `rhc pkg` argv and `configureOptions --rhc`. They have **not** been
-  exercised by upstream Cabal unit tests or a rebuilt `cabal-install`;
-  `cabal-install` rebuild + e2e (C), residual GHC-version guards (D) and
-  CI/full test suite (E) remain follow-ups under #1039.
+  `rhc pkg` argv and `configureOptions --rhc`. Slice C's
+  `validate-e2e.sh 3.16 --no-network` rebuilds `cabal-install`, builds and
+  runs the `compiler: rhc` fixture, and passes against the same toolchain
+  (2026-12-18). They have **not** been exercised by upstream Cabal unit tests;
+  residual GHC-version guards (slice D) and CI/full test suite (slice E)
+  remain follow-ups under #1039. Review follow-ups #1062 (patch-validator
+  empty-file guard) and #1069 (golden runner/driver cleanup) are still open.
 - Other Cabal modules with exhaustive `CompilerFlavor` cases (e.g.
-  `Register.hs`, `Install.hs`, `Haddock.hs`, `PreProcess.hs`) either have
-  wildcard fallbacks or belong to the deferred library/registration/repl paths;
-  they were deliberately left untouched for a minimal first patch.
+  `Install.hs`, `Haddock.hs`, `PreProcess.hs`) either have wildcard fallbacks
+  or belong to the deferred library/registration/repl paths; they were
+  deliberately left untouched for a minimal first patch. `Register.hs` is
+  patched only for package-DB creation/lookup via `rhcHcPkgInfo`;
+  `registerPackage` remains explicitly unsupported for RHC until #1041.
 - The companion probe harness (`tests/cabal_probe_test.zig`) and design note
   validate the `rhc` CLI query contract (including Haskell `Read` string
   escapes emitted by #1029) and a Cabal-shaped `--make` simple-executable
@@ -223,20 +302,23 @@ the complementary polarity.
 
 ## Scope and limitations
 
-The first slice is **executable-only and boot-store-backed**; do not claim
-end-to-end `cabal build` works yet.
+The scope is **executable-only and boot-store-backed**: a simple executable
+`cabal build` with `compiler: rhc` works end-to-end through the rebuilt
+patched `cabal-install` (slice C), while library builds, Custom/Hooks setup,
+3.14 end-to-end coverage and full Cabal test suites remain deferred.
 
 - **Libraries / `-c` (#1041)**: library builds and registration are deferred.
   The design maps `-c` to RHC compile-only per-module artifacts without linking
   (`rhc build --no-link`), but Cabal's GHC library path (`-c`, `.o`/`.hi`
   object pipeline, registration) needs explicit RHC handling in `GHC.Build.*`
   and `Register`.
-- **Package DB protocol (#1038)**: `rhc pkg` currently has JSON/human-readable
-  `list`, `describe`, `install`, `unregister`, `check`; it lacks GHC-compatible
-  `dump`/`init`/`update`/`register` and `--package-db`/`--global` flags.
-  `RHC.getInstalledPackages` / `getPackageDBContents` use `HcPkg` with
-  `rhcHcPkgInfo` (`rhc pkg ...`) and therefore cannot read a populated RHC
-  store end-to-end until #1038 lands.
+- **Package DB protocol (#1038, landed)**: `rhc pkg` now implements the
+  GHC-compatible `dump`/`init`/`update`/`register` protocol subset with
+  `--package-db=...`/`--global` flags. `RHC.getInstalledPackages` /
+  `getPackageDBContents` use `HcPkg` with `rhcHcPkgInfo` (`rhc pkg ...`);
+  slice C exercises `rhc pkg dump --global -v0`, `rhc pkg dump
+  --package-db=...`, and `rhc pkg init` end-to-end. Library registration
+  through `registerPackage` remains deferred to #1041.
 - **Package DB flags (#1040, #1050)**: `rhc` implements the GHC
   package-database stack flags `-package-db`, `-clear-package-db`,
   `-global-package-db`, `-user-package-db`, `-no-user-package-db` and
@@ -261,11 +343,13 @@ end-to-end `cabal build` works yet.
   version/flat-DB policy remains first-match (#1045), and unit-qualified
   interface identity/registration remains #1041.
 - **cabal-install and end-to-end validation (#1039)**: Cabal-the-library is
-  patched, compile-validated (slice A) and golden-validated (slice B) here,
-  but `cabal-install` is not rebuilt. Rebuilding `cabal-install` with
-  `compiler: rhc` (compiler selection/driver wiring) and end-to-end
-  `cabal build` coverage (slice C), residual guards (slice D) and CI/full
-  Cabal tests (slice E) are follow-ups.
+  patched, compile-validated (slice A), golden-validated (slice B), and slice
+  C rebuilds `cabal-install` 3.16.1.0 offline and validates a real simple
+  executable `cabal build` with `compiler: rhc` against a GHC reference. The
+  end-to-end rebuild uses cached/offline deps with `-native-dns` disabled;
+  default-flag `native-dns`/`resolv` coverage belongs to slice E. Residual
+  GHC-version guards (slice D) and CI/full Cabal tests (slice E) remain
+  follow-ups under #1039.
 - **ROADMAP**: rows for follow-ups #1032 and #1038–#1041 still need to be
   added under Phase 4 (#658); that bookkeeping sync is a separate
   project-planning change.

@@ -89,20 +89,21 @@ project-planning workflow. This decision does not edit `DESIGN.md` or
    is only needed if Cabal requires a distinct binary later; patched
    `rhcPkgProgram` is keyed `rhc-pkg` in `ProgramDb` but resolves to the
    configured `rhc` executable with a default `pkg` argument. GHC-compatible
-   `rhc pkg dump`/`init`/`update` operations are follow-up work (#1038), and
-   package-database stack flags are implemented in #1040 (environment seeding
-   and `-no-global-package-db` in #1050); the current JSON store is not
-   parseable by Cabal's `HcPkg` reader.
+   `rhc pkg dump`/`init`/`update`/`register` landed in #1038 (exercised
+   end-to-end by slice C's `rhc pkg dump --global -v0` and `rhc pkg init`),
+   and package-database stack flags are implemented in #1040 (environment
+   seeding and `-no-global-package-db` in #1050); library registration
+   remains #1041.
 5. **`-c` is compile-only, not C-object compilation**: map it to per-module
    artifact emission without linking (the same semantics as
    `rhc build --no-link`). `rhc` is not a C compiler driver. Full Cabal library
    builds remain out of scope until per-module artifacts and registration meet
    Cabal's expectations (#1041).
-6. **Executable-only, boot-store-backed scope for the first slice**: the probe
-   harness validates all query responses and a Cabal-shaped `rhc --make` simple
-   executable build. Do not claim end-to-end `cabal build` works until the
-   package-tool, library and patch-validation follow-ups land (#1038, #1039,
-   #1041).
+6. **Executable-only, boot-store-backed scope**: the probe harness validates
+   all query responses and a Cabal-shaped `rhc --make` simple executable build;
+   slice C (rebuilt patched `cabal-install` 3.16.1.0) additionally validates a
+   real simple-executable `cabal build` with `compiler: rhc` against a GHC
+   reference (2026-12-18). Library builds/registration remain #1041.
 7. **Probe harness is a Zig test suite** (`tests/cabal_probe_test.zig`, suite
    `cabal-probe`, wired as `zig build test-cabal-probe` and included in
    `zig build test`). Pure parse-shape validators run on fixtures; integration
@@ -191,7 +192,7 @@ Compiler
 ### GHC-specific Cabal branches added by the companion patches
 
 The patches slice the existing GHC machinery rather than duplicating it.
-Both patches touch the same eleven files:
+Both patches touch the same thirteen files:
 
 - `Cabal-syntax/src/Distribution/Compiler.hs`: add `RHC` to
   `CompilerFlavor` and `knownCompilerFlavors`; pretty-printing falls through
@@ -203,7 +204,7 @@ Both patches touch the same eleven files:
   `rhcPkgProgram` (defined in `Program.Builtin`) and `rhcImplInfo` (defined in
   `GHC.ImplInfo`). Probe helpers are not re-implemented: `configureCompiler`
   calls `GHC.Internal.getExtensions`, `getGhcInfo`, `targetPlatform` and
-  `configureToolchain`, hard-codes
+  `configureToolchainForRHC`, hard-codes
   `compilerLanguages = [(Haskell2010, "-XHaskell2010")]`, sets
   `compilerCompat = []`, and derives `AbiTag` from `Project Unit Id` (3.14
   uses `Map.lookup ... >>= stripPrefix (prettyShow compilerId <> "-")`; 3.16
@@ -211,7 +212,8 @@ Both patches touch the same eleven files:
   because RHC has no implicit user database; `getInstalledPackagesMonitorFiles`
   uses `--print-global-package-db` for `GlobalPackageDB`, the explicit path for
   `SpecificPackageDB`, and returns no monitor file for `UserPackageDB` (never
-  GHC's `~/.ghc/<platform-version>/package.conf.d` heuristic).
+  GHC's `~/.ghc/<platform-version>/package.conf.d` heuristic). It exports
+  `rhcHcPkgInfo` for `Register`.
 - `Cabal/src/Distribution/Simple/Program/Builtin.hs` and
   `Distribution/Simple/Program.hs`: define/export/register `rhcProgram` and
   `rhcPkgProgram` in `builtinPrograms`, so `--with-rhc`, `--with-rhc-pkg`,
@@ -235,6 +237,12 @@ Both patches touch the same eleven files:
   `rhcImplInfo` (no `rhcVersionImplInfo`) and an `RHC` case in `getImplInfo`.
   `rhcImplInfo` sets `reportsNoExt = False` to match #1029's
   one-line-per-`LanguageExtension` output.
+- `Cabal/src/Distribution/Simple/GHC/Internal.hs`: factor
+  `configureToolchain` through `configureToolchainImpl probeLdX` and export
+  `configureToolchainForRHC` (`probeLdX = False`). This skips GHC's `ld -x`
+  probe, which compiles a C file through the Haskell compiler; RHC's `-c` is
+  Haskell compile-only and is not a C compiler driver. Real `cabal build`
+  (slice C) hit this probe during configure.
 - `Cabal/src/Distribution/Simple/Program/GHC.hs`: allow `RHC` in the
   `renderGhcOptions` flavour guard.
 - `Cabal/src/Distribution/Simple/Compiler.hs`: make `ghcSupported` accept `RHC`
@@ -244,6 +252,11 @@ Both patches touch the same eleven files:
   executable is registered in the `ghcProgram` slot), and make `buildLib RHC`
   explicitly fail with `BuildingNotSupportedWithCompiler` (library builds and
   registration tracked in #1041).
+- `Cabal/src/Distribution/Simple/Register.hs`: import
+  `Distribution.Simple.RHC`; add `RHC` arms to `createPackageDB`
+  (`HcPkg.init (RHC.rhcHcPkgInfo progdb) ...`) and `withHcPkg`
+  (`f (RHC.rhcHcPkgInfo progdb)`); keep `registerPackage` explicitly
+  unsupported for `RHC` with the #1041 deferred comment.
 - `Cabal/Cabal.cabal`: register `Distribution.Simple.RHC`.
 
 #### Version differences between 3.14 and 3.16
@@ -294,9 +307,15 @@ via `contrib/cabal/validate-patches.sh`. Sub-step B adds the compiled
 `rhc-cabal-golden` driver (`contrib/cabal/golden/`) and
 `contrib/cabal/validate-golden.sh`; it validates the patched 3.16.1.0
 flavour, probe/configure, option rendering, monitor files and package-tool
-argv against `rhc` (passing 2026-12-18). See `contrib/cabal/README.md`
-(companion artifact) for base tags, apply instructions, hunk map, validation
-commands/status and remaining sub-steps C–E (#1039).
+argv against `rhc` (passing 2026-12-18). Sub-step C adds
+`contrib/cabal/validate-e2e.sh` and the `contrib/cabal/e2e/` fixture: it
+rebuilds patched `cabal-install` 3.16.1.0 offline, runs a simple-executable
+`cabal build` with `compiler: rhc` and a logging wrapper under an isolated
+`CABAL_DIR`, asserts the probe/`pkg dump`/`pkg init`/`--make` invocations and
+compares the executable output with a GHC reference (passing 2026-12-18). See
+`contrib/cabal/README.md` (companion artifact) for base tags, apply
+instructions, hunk map, validation commands/status and remaining slices D–E
+(#1039).
 
 ---
 
@@ -545,11 +564,13 @@ Cabal `PackageDB` stack entries map to RHC as follows:
 | Executable (`--make`) | Supported via #1029 mapping to `cmdBuild`; validated by the probe harness smoke test | — |
 | Query probes | All six validated by `tests/cabal_probe_test.zig` | — |
 | Library (`-c`, build/register) | Documented semantics only; `buildLib RHC` rejects with `BuildingNotSupportedWithCompiler` | #1041: RHC library build/registration arm matching Cabal's `.o`/`.hi` expectations or RHC artifact semantics |
-| Package DB read/write | Store path probes (`--print-global-package-db`) and ordered stack flags (#1040) | #1038: GHC-compatible `rhc pkg dump`/`init`/`update` and flags |
+| Package DB read/write | Store path probes (`--print-global-package-db`), ordered stack flags (#1040), and GHC-compatible `rhc pkg dump`/`init` (#1038, exercised by slice C) | #1041: library registration through `registerPackage` |
 | Boot packages (`-package`/`-package-id`) | Descriptor/fallback resolution and visibility enforcement (#1032): exposed packages preload with their `depends` closure; missing packages diagnose `E018` | #1045: duplicate-version and legacy flat-DB policy; #1041: unit-qualified interface identity/registration |
 
-The design does **not** claim end-to-end `cabal build` works in the first
-slice: it is executable-only and boot-store-backed.
+The design remains **executable-only and boot-store-backed**: slice C proves a
+simple-executable `cabal build` works end-to-end through a rebuilt patched
+`cabal-install` 3.16.1.0, while library builds and registration remain #1041
+and residual GHC-version guards remain slice D.
 
 ---
 
@@ -649,10 +670,12 @@ harness stays the fast CI gate for the CLI contract.
 
 Known limitations of this design slice, each tracked by a GitHub issue:
 
-1. **GHC-compatible package DB protocol (#1038)**:
+1. **GHC-compatible package DB protocol (#1038, landed)**:
    `rhc pkg dump`/`init`/`update`/`register` with `--package-db`/`--global`/
-   `--no-user-*` flags and `InstalledPackageInfo`-compatible output (the
-   existing store is JSON/human-readable; #650/#651 design).
+   `--no-user-*` flags and `InstalledPackageInfo`-compatible output. Slice C
+   exercises `rhc pkg dump --global -v0`, `rhc pkg dump --package-db=...` and
+   `rhc pkg init` end-to-end; library registration via `registerPackage`
+   remains #1041.
 2. **Cabal upstream patch and `cabal-install` wiring (#1039)**: sub-step A
    compile-validates both companion patches against pristine `Cabal-syntax` +
    `Cabal` library builds with `contrib/cabal/validate-patches.sh` (GHC
@@ -661,14 +684,18 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    (`contrib/cabal/validate-golden.sh`) covering `classifyCompilerFlavor`,
    `getImplInfo`, renderer, configure/probe, monitor files, package-DB
    readback and package-tool argv; `validate-golden.sh 3.16 --no-network`
-   passes (2026-12-18). Remaining slices: **C** rebuild `cabal-install`
-   against the local patched libraries and run an end-to-end
+   passes (2026-12-18). Sub-step C (2026-12-18) rebuilds `cabal-install`
+   3.16.1.0 against the local patched libraries and runs an end-to-end
    simple-executable `cabal build` using `compiler: rhc` /
-   `with-compiler: <path>` (depends on #1038/#1040); **D** address the
-   residual GHC-version branches documented under
+   `with-compiler: <path>` via `contrib/cabal/validate-e2e.sh 3.16
+   --no-network`, which passes: it covers the `Register` `createPackageDB`/
+   `withHcPkg` arms and `GHC/Internal.configureToolchainForRHC` (no ld C
+   probe). The rebuild disables `-native-dns` and uses cached offline deps.
+   **D** address the residual GHC-version branches documented under
    [Residual GHC-version branches](#residual-ghc-version-branches); **E** add
    a path-filtered CI job and upstream/full Cabal tests. Also revisit whether
-   a `rhc-pkg` alias is needed.
+   a `rhc-pkg` alias is needed. Open review follow-ups: #1062 (empty-patch
+   validator guard) and #1069 (golden cleanup).
 3. **Explicit `-package-db` path diagnostics (follow-up from #1040/#1050)**:
    Environment-derived package-database paths (`RHC_PACKAGE_PATH`/
    `GHC_PACKAGE_PATH`) are validated eagerly, while explicit `-package-db`
@@ -701,10 +728,13 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    assertions and `configureOptions --rhc`. Validation on 2026-12-18 passes
    with GHC 9.12.2 / cabal-install 3.16.1.0 (`rhc-cabal-golden: PASS`, zero
    warnings in patched modules and golden package). It is deliberately not
-   wired into `zig build test`; slices C (rebuild `cabal-install` + end-to-end
-   `cabal build`), D (residual GHC-version guards) and E (path-filtered CI
-   job / upstream Cabal tests) remain follow-ups under #1039. Re-run
-   `validate-golden.sh 3.16 --no-network` after #1033/#1050 or patch changes.
+   wired into `zig build test`; slice C (rebuild `cabal-install` + end-to-end
+   `cabal build`, described above) now passes alongside A/B, while D
+   (residual GHC-version guards) and E (path-filtered CI job / upstream Cabal
+   tests) remain follow-ups under #1039. Open review follow-ups #1062 and
+   #1069 cover the empty-patch validator guard and golden runner/driver
+   cleanup. Re-run `validate-golden.sh 3.16 --no-network` and
+   `validate-e2e.sh 3.16 --no-network` after patch changes.
 
 ---
 
@@ -721,7 +751,8 @@ Known limitations of this design slice, each tracked by a GitHub issue:
   GHC-compatible package DB protocol), #1039 (compile/validate patches and
   `cabal-install` wiring), #1041 (library builds and package registration),
   #1045 (duplicate/flat package DB policy), #1059 (eager explicit
-  `-package-db` path validation and diagnostics).
+  `-package-db` path validation and diagnostics), #1062 (patch validator
+  empty-file guard), #1069 (golden cleanup).
 - `docs/decisions/0008-rhc-internal-package-ecosystem.md` — Phase 4 north-star
   and package-tool naming (`rhc-pkg` vision vs implemented `rhc pkg`).
 - `docs/plans/2026-03-31-package-store-design.md` — JSON package store layout.

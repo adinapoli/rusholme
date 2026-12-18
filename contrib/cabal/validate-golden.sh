@@ -237,7 +237,7 @@ materialize_tree() {
 }
 
 # Paths touched by the patch (for warning attribution).
-patched_modules_re='Distribution/Simple/RHC\.hs|Distribution/Compiler\.hs|Distribution/Simple/Setup/Config\.hs|Distribution/Simple/(Configure|Compiler|Build|Program|Program/Builtin|Program/GHC|GHC/ImplInfo)\.hs'
+patched_modules_re='Distribution/Simple/(RHC|Register)\.hs|Distribution/Compiler\.hs|Distribution/Simple/Setup/Config\.hs|Distribution/Simple/(Configure|Compiler|Build|Program|Program/Builtin|Program/GHC|GHC/ImplInfo|GHC/Internal)\.hs'
 
 if ! materialize_tree; then
     echo "validate-golden: FAILED" >&2
