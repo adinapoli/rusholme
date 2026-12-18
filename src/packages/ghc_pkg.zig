@@ -701,11 +701,23 @@ fn parseTokenList(alloc: std.mem.Allocator, raw: []const u8) ![]const []const u8
                             try appendCodepoint(&token, alloc, value);
                         },
                         'A'...'Z' => {
+                            // Cabal/Haskell lex the longest valid ASCII control
+                            // mnemonic prefix; trailing uppercase letters are
+                            // literal text (e.g. \SOX -> SO + 'X').
                             var j = i;
                             while (j < raw.len and raw[j] >= 'A' and raw[j] <= 'Z') j += 1;
-                            const value = asciiEscapeValue(raw[i..j]) orelse return error.IpiMalformedLine;
-                            try appendCodepoint(&token, alloc, value);
-                            i = j - 1;
+                            const upper_run = raw[i..j];
+                            var matched: ?struct { len: usize, value: u8 } = null;
+                            var len = @min(upper_run.len, 3);
+                            while (len >= 2) : (len -= 1) {
+                                if (asciiEscapeValue(upper_run[0..len])) |value| {
+                                    matched = .{ .len = len, .value = value };
+                                    break;
+                                }
+                            }
+                            const m = matched orelse return error.IpiMalformedLine;
+                            try appendCodepoint(&token, alloc, m.value);
+                            i = i + m.len - 1;
                         },
                         else => return error.IpiMalformedLine,
                     }
@@ -2525,6 +2537,21 @@ test "parseIpi decodes Haskell/Cabal escapes like Cabal showToken" {
     try std.testing.expectError(
         error.IpiMalformedLine,
         parseIpi(alloc, "name: e\nversion: 1\nid: e-1\nimport-dirs: \"\\o8\"\n"),
+    );
+}
+
+test "parseIpi matches longest named ASCII escape prefix" {
+    const alloc = std.testing.allocator;
+    const source =
+        "name: e\nversion: 1.0\nid: e-1.0\n" ++
+        "import-dirs: \"/tmp/names\\SOX\\SOHX\\DELX\\SPA\\SO\\&H\"\n";
+    var ipi = try parseIpi(alloc, source);
+    defer ipi.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/names\x0eX\x01X\x7fX A\x0eH", ipi.import_dirs[0]);
+
+    try std.testing.expectError(
+        error.IpiMalformedLine,
+        parseIpi(alloc, "name: e\nversion: 1\nid: e-1\nimport-dirs: \"\\XYZ\"\n"),
     );
 }
 
