@@ -299,12 +299,50 @@ index 557ecf0..02365c2 100644
    | otherwise =
        concat
          [ case flagToMaybe (ghcOptMode opts) of
+diff --git a/Cabal/src/Distribution/Simple/GHC/Internal.hs b/Cabal/src/Distribution/Simple/GHC/Internal.hs
+index 9e252d7..ecd028a 100644
+--- a/Cabal/src/Distribution/Simple/GHC/Internal.hs
++++ b/Cabal/src/Distribution/Simple/GHC/Internal.hs
+@@ -18,2 +18,3 @@ module Distribution.Simple.GHC.Internal
+   ( configureToolchain
++  , configureToolchainForRHC
+   , getLanguages
+@@ -107,3 +108,23 @@ configureToolchain
+   -> ProgramDb
+-configureToolchain _implInfo ghcProg ghcInfo =
++configureToolchain = configureToolchainImpl True
++
++-- | Like 'configureToolchain', but skips the @ld -x@ probe that compiles
++-- a C file through the Haskell compiler. RHC is not a C compiler driver
++-- (@-c@ is Haskell compile-only), so that probe cannot run under it.
++configureToolchainForRHC
++  :: GhcImplInfo
++  -> ConfiguredProgram
++  -> Map String String
++  -> ProgramDb
++  -> ProgramDb
++configureToolchainForRHC = configureToolchainImpl False
++
++configureToolchainImpl
++  :: Bool
++  -> GhcImplInfo
++  -> ConfiguredProgram
++  -> Map String String
++  -> ProgramDb
++  -> ProgramDb
++configureToolchainImpl probeLdX _implInfo ghcProg ghcInfo =
+   addKnownProgram
+@@ -234,3 +255,3 @@ configureToolchain _implInfo ghcProg ghcInfo =
+     configureLd v ldProg = do
+-      ldProg' <- configureLd' v ldProg
++      ldProg' <- if probeLdX then configureLd' v ldProg else return ldProg
+       return
 diff --git a/Cabal/src/Distribution/Simple/RHC.hs b/Cabal/src/Distribution/Simple/RHC.hs
 new file mode 100644
-index 0000000..0a7006d
+index 0000000..f092bb5
 --- /dev/null
 +++ b/Cabal/src/Distribution/Simple/RHC.hs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,288 @@
 +{-# LANGUAGE DataKinds #-}
 +{-# LANGUAGE NamedFieldPuns #-}
 +{-# LANGUAGE ScopedTypeVariables #-}
@@ -329,6 +367,7 @@ index 0000000..0a7006d
 +  ( rhcProgram
 +  , rhcPkgProgram
 +  , rhcImplInfo
++  , rhcHcPkgInfo
 +  , configure
 +  , configureCompiler
 +  , compilerProgramDb
@@ -460,7 +499,7 @@ index 0000000..0a7006d
 +          (Map.insert (programName ghcProgram) rhcProg)
 +          progdb2
 +  return $
-+    Internal.configureToolchain
++    Internal.configureToolchainForRHC
 +      rhcImplInfo
 +      rhcProg
 +      (compilerProperties comp)
@@ -592,6 +631,28 @@ index 0000000..0a7006d
 +getGlobalPackageDB verbosity rhcProg =
 +  dropWhileEndLE isSpace
 +    `fmap` getProgramOutput verbosity rhcProg ["--print-global-package-db"]
+diff --git a/Cabal/src/Distribution/Simple/Register.hs b/Cabal/src/Distribution/Simple/Register.hs
+index 4896278..c8f0881 100644
+--- a/Cabal/src/Distribution/Simple/Register.hs
++++ b/Cabal/src/Distribution/Simple/Register.hs
+@@ -62,2 +62,3 @@ import qualified Distribution.Simple.GHCJS as GHCJS
+ import qualified Distribution.Simple.PackageIndex as Index
++import qualified Distribution.Simple.RHC as RHC
+ import qualified Distribution.Simple.UHC as UHC
+@@ -371,2 +372,3 @@ createPackageDB verbosity comp progdb preferCompat dbPath =
+     GHCJS -> HcPkg.init (GHCJS.hcPkgInfo progdb) verbosity False dbPath
++    RHC -> HcPkg.init (RHC.rhcHcPkgInfo progdb) verbosity preferCompat dbPath
+     UHC -> return ()
+@@ -421,2 +423,3 @@ withHcPkg verbosity name comp progdb f =
+     GHCJS -> f (GHCJS.hcPkgInfo progdb)
++    RHC -> f (RHC.rhcHcPkgInfo progdb)
+     _ -> dieWithException verbosity $ WithHcPkg name
+@@ -440,2 +443,5 @@ registerPackage verbosity comp progdb mbWorkDir packageDbs installedPkgInfo regi
+     UHC -> UHC.registerPackage verbosity mbWorkDir comp progdb packageDbs installedPkgInfo
++    RHC ->
++      -- Library/package registration for RHC is deferred to #1041.
++      dieWithException verbosity RegisteringNotImplemented
+     _ -> dieWithException verbosity RegisteringNotImplemented
 diff --git a/Cabal/src/Distribution/Simple/Setup/Config.hs b/Cabal/src/Distribution/Simple/Setup/Config.hs
 index 729b466..535faaf 100644
 --- a/Cabal/src/Distribution/Simple/Setup/Config.hs

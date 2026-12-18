@@ -143,7 +143,7 @@ materialize_tree() {
 }
 
 # Paths touched by either patch (for warning attribution).
-patched_modules_re='Distribution/Simple/RHC\.hs|Distribution/Compiler\.hs|Distribution/Simple/Setup/Config\.hs|Distribution/Simple/(Configure|Compiler|Build|Program|Program/Builtin|Program/GHC|GHC/ImplInfo)\.hs'
+patched_modules_re='Distribution/Simple/(RHC|Register)\.hs|Distribution/Compiler\.hs|Distribution/Simple/Setup/Config\.hs|Distribution/Simple/(Configure|Compiler|Build|Program|Program/Builtin|Program/GHC|GHC/ImplInfo|GHC/Internal)\.hs'
 
 validate_one() {
     local ver="$1" tag tree patchfile log dryrun_log apply_log rc warnings patched_warnings
