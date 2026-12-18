@@ -15,6 +15,11 @@
 //!   `-global-package-db`, `-user-package-db`, `-package-db`,
 //!   `-no-user-package-db`) are applied sequentially in GHC order and resolved
 //!   for artifact lookup with the highest-precedence entry first (#1040).
+//!   Package visibility and unit-id flags (`-hide-all-packages`, `-package`,
+//!   `-package-id`, `-this-unit-id`) are passed to `compile_env` and enforced
+//!   against descriptor-backed package metadata (#1032): hidden packages and
+//!   unexposed modules are rejected for home imports, and `-this-unit-id` is
+//!   validated/collision-checked and salted into home `.rhi` fingerprints.
 //!   `-c` is compile-only: it sets `--no-link`, emits per-module
 //!   `.bc` (and `.rhi` when `-odir`/`-outputdir` is given) artifacts, does
 //!   not produce an executable, and rejects `-o`.
@@ -23,13 +28,11 @@
 //!   silently ignored.
 //!
 //! Deliberately deferred (parsed and recorded, not yet enforced):
-//! - package visibility and unit-id semantics (`-hide-all-packages`,
-//!   `-package`, `-package-id`, `-this-unit-id`), tracked in:
-//!   https://github.com/adinapoli/rusholme/issues/1032
-//! - package-DB stack flags control package-database artifact search only;
-//!   visibility and descriptor-based resolution remain #1032, and source-
-//!   prepended boot modules are still present even with an empty stack
-//!   (including after `-clear-package-db`).
+//! - package-DB stack flags control package-database artifact lookup and feed
+//!   descriptor-based visibility resolution; source-prepended boot modules
+//!   are still present even with an empty stack (including after
+//!   `-clear-package-db`), though home imports of hidden package-owned boot
+//!   modules are rejected by #1032.
 //! - CLI `-X` injection into `CompileEnv` and transitive `--make` import
 //!   chasing, tracked in: https://github.com/adinapoli/rusholme/issues/1033
 //! - separate `-hidir`/`-hiedir`/`-stubdir` artifact placement and boot
@@ -512,11 +515,11 @@ pub const DriverOptions = struct {
     output: ?[]const u8 = null,
     opt_level: DriverOptLevel = .O0,
     package_db_stack: []const PackageDb = &default_package_db_stack,
-    package_env_clear: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
-    hide_all_packages: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
-    packages: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
-    package_ids: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
-    this_unit_id: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1032
+    package_env_clear: bool = false, // `-package-env=-` tolerated as a clear marker
+    hide_all_packages: bool = false,
+    packages: []const []const u8 = &.{},
+    package_ids: []const []const u8 = &.{},
+    this_unit_id: ?[]const u8 = null,
     building_cabal_package: bool = false, // tracked in: https://github.com/adinapoli/rusholme/issues/1035
     output_dir: ?[]const u8 = null,
     obj_dir: ?[]const u8 = null,

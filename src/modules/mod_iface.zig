@@ -1216,6 +1216,29 @@ pub fn computeFingerprint(source: []const u8, dep_fingerprints: []const u64) u64
     return h.final();
 }
 
+/// Like `computeFingerprint`, but salts the hash with the current unit id
+/// when one is present so that home modules compiled under different
+/// `-this-unit-id` values do not share stale `.rhi` caches.
+///
+/// A `null` unit id is byte-identical to `computeFingerprint`.
+pub fn computeFingerprintWithUnit(
+    source: []const u8,
+    unit_id: ?[]const u8,
+    dep_fingerprints: []const u64,
+) u64 {
+    const unit = unit_id orelse return computeFingerprint(source, dep_fingerprints);
+
+    var h = std.hash.Wyhash.init(0);
+    h.update(source);
+    const unit_len: u64 = unit.len;
+    h.update(std.mem.asBytes(&unit_len));
+    h.update(unit);
+    for (dep_fingerprints) |fp| {
+        h.update(std.mem.asBytes(&fp));
+    }
+    return h.final();
+}
+
 /// Derive the `.rhi` path from a source file path by replacing the extension.
 ///
 /// Example: `/path/to/Foo.hs` → `/path/to/Foo.rhi`
@@ -1670,6 +1693,37 @@ test "computeFingerprint: different dep fingerprint → different result" {
 test "computeFingerprint: non-zero result for non-empty source" {
     const fp = computeFingerprint("module Main where\nmain = pure ()", &.{});
     try testing.expect(fp != 0);
+}
+
+test "mod_iface: computeFingerprintWithUnit null unit matches computeFingerprint" {
+    try testing.expectEqual(
+        computeFingerprint("module Foo where", &.{}),
+        computeFingerprintWithUnit("module Foo where", null, &.{}),
+    );
+    try testing.expectEqual(
+        computeFingerprint("module Foo where", &.{ 10, 20 }),
+        computeFingerprintWithUnit("module Foo where", null, &.{ 10, 20 }),
+    );
+}
+
+test "mod_iface: computeFingerprintWithUnit salts distinct unit ids" {
+    const source = "module Foo where\nfoo = 1";
+    const fp_a = computeFingerprintWithUnit(source, "main-1.0", &.{42});
+    const fp_b = computeFingerprintWithUnit(source, "main-2.0", &.{42});
+    try testing.expect(fp_a != fp_b);
+    try testing.expect(fp_a != computeFingerprint(source, &.{42}));
+    try testing.expect(fp_b != computeFingerprint(source, &.{42}));
+
+    try testing.expectEqual(
+        fp_a,
+        computeFingerprintWithUnit(source, "main-1.0", &.{42}),
+    );
+}
+
+test "mod_iface: computeFingerprintWithUnit includes dependency fingerprints" {
+    const fp1 = computeFingerprintWithUnit("module Foo where", "main-1.0", &.{100});
+    const fp2 = computeFingerprintWithUnit("module Foo where", "main-1.0", &.{200});
+    try testing.expect(fp1 != fp2);
 }
 
 test "rhiPath: replaces .hs extension with .rhi" {

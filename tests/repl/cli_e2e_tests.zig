@@ -1103,7 +1103,7 @@ test "cli e2e: ghc compat response-file --make builds runnable executable" {
     try rsp_buf.print(allocator, "-outputdir {s}\n-odir {s}\n-hidir {s}\n-hiedir {s}\n-stubdir {s}\n", .{ build_dir, build_dir, build_dir, build_dir, build_dir });
     try rsp_buf.print(allocator, "-i\n-i{s}\n-i{s}\n-I{s}\n-optP-include\n-optP{s}\n", .{ app_dir, dir, include_dir, ghc_options });
     try rsp_buf.appendSlice(allocator, "-this-unit-id main-1.0\n-hide-all-packages\n-Wmissing-home-modules\n-no-user-package-db\n");
-    try rsp_buf.print(allocator, "-package-db {s}\n-package-id base-4.0\n-XHaskell2010\n{s}\nHelper\n-o {s}\n", .{ pkgdb_dir, main_path, bin_path });
+    try rsp_buf.print(allocator, "-package-db {s}\n-package-id base-0.1.0\n-XHaskell2010\n{s}\nHelper\n-o {s}\n", .{ pkgdb_dir, main_path, bin_path });
     try tmp.dir.writeFile(io, .{ .sub_path = "cabal.rsp", .data = rsp_buf.items });
 
     const rsp_path = try std.fs.path.join(allocator, &.{ dir, "cabal.rsp" });
@@ -1473,4 +1473,198 @@ test "cli e2e: ghc compat rejects unsupported codegen flags" {
     try testing.expectEqual(process.Child.Term{ .exited = 1 }, ext.term);
     try expectContains(ext.stderr, "unsupported language extension");
     try expectContains(ext.stderr, "-XArrows");
+}
+
+test "cli e2e: ghc compat enforces package visibility with -hide-all-packages" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"visible-ok\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "HiddenDep.hs",
+        .data = "module MainHidden where\n\nimport GHC.Base\n\nanswer :: Char\nanswer = 'x'\n",
+    });
+    try tmp.dir.createDirPath(io, "pkgdb");
+
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const hidden_path = try std.fs.path.join(allocator, &.{ dir, "HiddenDep.hs" });
+    defer allocator.free(hidden_path);
+    const pkgdb = try std.fs.path.join(allocator, &.{ dir, "pkgdb" });
+    defer allocator.free(pkgdb);
+    const hidden_exe = try std.fs.path.join(allocator, &.{ dir, "hidden-exe" });
+    defer allocator.free(hidden_exe);
+    const dep_exe = try std.fs.path.join(allocator, &.{ dir, "dep-exe" });
+    defer allocator.free(dep_exe);
+    const visible_exe = try std.fs.path.join(allocator, &.{ dir, "visible-exe" });
+    defer allocator.free(visible_exe);
+
+    // -hide-all-packages with no exposed package hides the implicit Prelude.
+    const hidden = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-O0",
+        main_path,
+        "-o",
+        hidden_exe,
+    });
+    defer hidden.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, hidden.term);
+    try expectContains(hidden.stderr, "E019");
+    try expectContains(hidden.stderr, "Prelude");
+    try expectContains(hidden.stderr, "base");
+    try expectContains(hidden.stderr, "-package base");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "hidden-exe", .{}));
+
+    // base is exposed, but its hidden dependency rhc-internal (GHC.Base) is not.
+    const dep = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package",
+        "base",
+        "-O0",
+        hidden_path,
+        "-o",
+        dep_exe,
+    });
+    defer dep.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, dep.term);
+    try expectContains(dep.stderr, "E019");
+    try expectContains(dep.stderr, "GHC.Base");
+    try expectContains(dep.stderr, "rhc-internal");
+    try expectContains(dep.stderr, "-package rhc-internal");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "dep-exe", .{}));
+
+    // Explicitly exposing base, plus -no-user-package-db with an explicit
+    // package DB, builds and runs.
+    const visible = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package",
+        "base",
+        "-this-unit-id",
+        "main-1.0",
+        "-no-user-package-db",
+        "-package-db",
+        pkgdb,
+        "-O0",
+        main_path,
+        "-o",
+        visible_exe,
+    });
+    defer visible.deinit(allocator);
+    if (visible.term.exited != 0) {
+        std.debug.print("rhc package visibility build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ visible.term, visible.stdout, visible.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try runProgram(allocator, visible_exe);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("visible-ok\n", run.stdout);
+}
+
+test "cli e2e: ghc compat package selection and unit-id diagnostics" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"never\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out = try std.fs.path.join(allocator, &.{ dir, "never-exe" });
+    defer allocator.free(out);
+
+    const missing_pkg = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package",
+        "no-such-pkg",
+        "-O0",
+        main_path,
+        "-o",
+        out,
+    });
+    defer missing_pkg.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, missing_pkg.term);
+    try expectContains(missing_pkg.stderr, "E018");
+    try expectContains(missing_pkg.stderr, "no-such-pkg");
+    try expectContains(missing_pkg.stderr, "-package");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-exe", .{}));
+
+    const missing_id = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package-id",
+        "no-such-1.0",
+        "-O0",
+        main_path,
+        "-o",
+        out,
+    });
+    defer missing_id.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, missing_id.term);
+    try expectContains(missing_id.stderr, "E018");
+    try expectContains(missing_id.stderr, "no-such-1.0");
+    try expectContains(missing_id.stderr, "-package-id");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-exe", .{}));
+
+    const collision = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package",
+        "base",
+        "-this-unit-id",
+        "base-0.1.0",
+        "-O0",
+        main_path,
+        "-o",
+        out,
+    });
+    defer collision.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, collision.term);
+    try expectContains(collision.stderr, "E021");
+    try expectContains(collision.stderr, "base-0.1.0");
+    try expectContains(collision.stderr, "base");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-exe", .{}));
+
+    const malformed = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-hide-all-packages",
+        "-package",
+        "base",
+        "-this-unit-id",
+        "bad id",
+        "-O0",
+        main_path,
+        "-o",
+        out,
+    });
+    defer malformed.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, malformed.term);
+    try expectContains(malformed.stderr, "E020");
+    try expectContains(malformed.stderr, "bad id");
+    try expectContains(malformed.stderr, "-this-unit-id");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-exe", .{}));
 }

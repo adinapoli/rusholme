@@ -115,11 +115,16 @@ end-to-end `cabal build` works yet.
   `[GlobalPackageDB]` (no implicit user database). Environment-derived stack
   entries (`RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH`) and `-no-global-package-db`
   remain follow-ups (#1050).
-- **Visibility and unit-id enforcement (#1032)**: #1029 parses
-  `-hide-all-packages`, `-package`, `-package-id`, `-this-unit-id` and
-  `-no-user-package-db` but does not enforce package visibility or unit-id
-  semantics yet; the probe smoke omits package flags for that reason as well
-  as boot package availability (#653/#654/#655).
+- **Visibility and unit-id enforcement (#1032)**: `-hide-all-packages`,
+  `-package`, `-package-id` and `-this-unit-id` are enforced against
+  descriptor-backed package databases plus the shared boot manifest fallback:
+  hidden packages/unexposed modules diagnose `E019`, unknown packages/unit ids
+  `E018`, malformed unit ids `E020`, and collisions `E021`; home `.rhi`
+  fingerprints are salted by `-this-unit-id`. `-no-user-package-db` remains
+  the #1040 stack-removal/no-op for RHC's implicit user-DB-less default. The
+  probe smoke passes `-package base` under `-hide-all-packages`. Duplicate
+  version/flat-DB policy remains first-match (#1045), and unit-qualified
+  interface identity/registration remains #1041.
 - **cabal-install and patch validation (#1039)**: only Cabal-the-library is
   patched. Enabling `compiler: rhc-0.1` in `cabal-install` (compiler
   selection/driver wiring), compiling the patches and adding end-to-end

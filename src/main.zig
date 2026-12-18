@@ -534,6 +534,7 @@ pub fn main(init: std.process.Init) !void {
                 backend_kind,
                 build_res.args.repl != 0,
                 build_package_dbs.items,
+                .{},
                 opt_level,
                 rts_backend,
                 build_res.args.@"artifact-dir",
@@ -680,6 +681,13 @@ fn tryGhcCompat(
         },
     };
 
+    const package_selection = rusholme.packages.package_db.Selection{
+        .hide_all_packages = opts.hide_all_packages,
+        .packages = opts.packages,
+        .package_ids = opts.package_ids,
+        .this_unit_id = opts.this_unit_id,
+    };
+
     try cmdBuild(
         allocator,
         io,
@@ -688,6 +696,7 @@ fn tryGhcCompat(
         .native,
         false,
         package_db_paths,
+        package_selection,
         opt_level,
         .arena,
         artifact_dir,
@@ -1080,12 +1089,17 @@ fn assembleSourceModules(
             if (user_module_names.contains(boot.module_name)) continue;
             const boot_path = boot.pathFn();
             if (readSourceFile(arena_alloc, io, boot_path)) |boot_source| {
+                const boot_package_name: ?[]const u8 = if (boot_packages.packageForModule(boot.module_name)) |pkg|
+                    pkg.name
+                else
+                    null;
                 try source_modules.append(arena_alloc, .{
                     .module_name = boot.module_name,
                     .source = boot_source,
                     .file_id = next_file_id,
                     .source_path = if (cache_boot_sources) boot_path else null,
                     .display_path = boot_path,
+                    .package_name = boot_package_name,
                 });
                 next_file_id += 1;
             } else |err| {
@@ -1122,6 +1136,7 @@ fn cmdBuild(
     backend_kind: rusholme.backend.backend_mod.BackendKind,
     is_repl: bool,
     package_dbs: []const []const u8,
+    package_selection: rusholme.packages.package_db.Selection,
     opt_level: rusholme.backend.llvm.OptLevel,
     rts_backend: rusholme.backend.grin_to_llvm.RtsBackend,
     artifact_dir: ?[]const u8,
@@ -1140,8 +1155,9 @@ fn cmdBuild(
 
     // Package-database policy belongs to the CLI caller: `rhc build` appends
     // the default global DB after user `--package-db` paths, while the
-    // GHC-compat driver resolves its ordered stack flags (#1040).
-    // `cmdBuild` searches exactly the paths it is handed.
+    // GHC-compat driver resolves its ordered stack flags (#1040) and passes
+    // the parsed package visibility / unit-id selection (#1032). `cmdBuild`
+    // searches exactly the paths it is handed.
 
     // Boot Prelude stack (unless `--no-boot`) + the user's files, with
     // monotonic file_ids. See `assembleSourceModules`. We still source-prepend
@@ -1153,7 +1169,13 @@ fn cmdBuild(
     // https://github.com/adinapoli/rusholme/issues/840).
     const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir == null);
 
-    var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, package_dbs);
+    var session_result = try compile_env_mod.compileProgramWithOptions(
+        arena_alloc,
+        io,
+        source_modules,
+        package_dbs,
+        .{ .package_selection = package_selection },
+    );
     var session = &session_result.env;
     defer session.deinit();
 
