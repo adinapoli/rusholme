@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17
 **Status:** Proposed
-**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #1032 (package visibility/unit-id enforcement), #1040 (package-DB stack flags), #1050 (package-path env seeding and `-no-global-package-db`), #658 (Phase 4 epic)
+**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #1032 (package visibility/unit-id enforcement), #1034 (ordered output directories and boot-artifact exclusion), #1040 (package-DB stack flags), #1050 (package-path env seeding and `-no-global-package-db`), #658 (Phase 4 epic)
 **Depends on:** #1029 (GHC-compatible `rhc` CLI query and driver flags)
 
 ---
@@ -182,7 +182,7 @@ Compiler
   | `flagGhciScript` | `False` | No GHCi script support |
   | `flagProfAuto`, `flagProfLate` | `False` | No profiling flags |
   | `flagPackageConf` | `False` | Package databases use `-package-db` |
-  | `flagDebugInfo`, `flagHie` | `False` | No `-g`/`-hiedir` support |
+  | `flagDebugInfo`, `flagHie` | `False` | No `-g`; `-hiedir` is accepted and recorded in order but is a no-op (`flagHie = False`), since no `.hie` files are emitted |
   | `supportsDebugLevels` | `False` | No numeric `-g` levels |
   | `supportsPkgEnvFiles` | `False` | `rhc` does not read `.ghc.environment` files; `-package-env=-` is tolerated as a no-op |
   | `flagWarnMissingHomeModules` | `True` | `-Wmissing-home-modules` is accepted |
@@ -380,7 +380,11 @@ exit nonzero — **never silently ignore a codegen-changing flag**.
 | `-hide-all-packages` | Build starts with no exposed packages. Home imports of hidden packages/modules diagnose `E019` (`package_hidden`) with a `-package` suggestion; package-owned boot sources stay source-compiled behind the scenes while user imports are filtered. |
 | `-package <name>` / `-package-id <unit-id>` | Resolved against descriptor-backed package DBs plus boot-manifest fallback metadata; unknown names/unit ids diagnose `E018` (`package_not_found`) naming the flag. Exposure is explicit-only under `-hide-all-packages` (dependencies are preloaded but stay hidden); duplicate/flat-DB policy is first-match pending #1045. |
 | `-this-unit-id <id>` | Validated for charset (`E020`) and collision-checked against known package unit ids (`E021`); salted into home-source `.rhi` cache fingerprints. Unit-qualified interface identity/registration remains #1041. |
-| `-outputdir <dir>`, `-odir <dir>`, `-hidir <dir>`, `-stubdir <dir>` | Output/artifact directory for generated per-module artifacts (normalised to the artifact directory). |
+| `-outputdir <dir>` | Sets all four output directories (`object`, `interface`, `hie`, `stub`) to `<dir>` at that point in the argument order; each defaults to `.`. A later specific flag overrides only its own directory, and a later `-outputdir` overrides earlier specific flags (GHC `setOutputDir` semantics). |
+| `-odir <dir>` | Object/bitcode directory for per-module `.bc` artifacts; default `.` (or the last `-outputdir`). |
+| `-hidir <dir>` | Interface directory for per-module `.rhi` artifacts; default `.` (or the last `-outputdir`). |
+| `-hiedir <dir>` | Recorded in order (and overridden by a later `-outputdir`) as a validated no-op: RHC emits no `.hie` files and creates no directory. `flagHie` remains `False` and `-fwrite-ide-info` is rejected. |
+| `-stubdir <dir>` | Recorded in order as a validated no-op while RHC has no FFI stub emission (no directory is created). |
 | `-i`, `-i<dir>` | GHC import-path semantics: bare `-i` clears the search path, `-i<dir>` adds a source directory. |
 | `-I<dir>` | C include search directory; preserved for FFI/C-backend use. |
 | `-optP<arg>` | CPP preprocessor option; parsed and forwarded if preprocessing is used, otherwise must not change codegen silently. |
@@ -463,6 +467,46 @@ in `DriverOptions.package_db_stack` (`PackageDb = global | user | specific`):
   deterministic first-match pending #1045. Cabal's renderer does not emit the
   environment variables, but the driver accepts them for GHC parity.
 
+### Output directories and boot artifacts (#1034)
+
+GHC applies output-directory flags left to right (`setOutputDir`):
+`-outputdir` sets the object, interface, HIE and stub directories at that
+point, later `-odir`/`-hidir`/`-hiedir`/`-stubdir` flags override only their
+own directory, and a later `-outputdir` overrides earlier specific flags.
+`DriverOptions.output_dirs` models this as an ordered `OutputDirs` value
+whose `object`, `interface`, `hie` and `stub` fields all default to `.`.
+`-hiedir` and `-stubdir` are validated (missing or empty arguments diagnose)
+and recorded with the correct ordering, but remain no-ops: RHC produces no
+HIE files and no FFI stubs yet, so no directories or files are created for
+them, `flagHie` stays `False`, and `-fwrite-ide-info` remains rejected.
+Genuine `.hie` and FFI stub emission is follow-up work once HIE support and
+the FFI bridge (#344) land, tracked in #1071.
+
+The GHC-compatible driver always passes explicit artifact directories to
+`cmdBuild` (`ArtifactOutput.rhi_dir = output_dirs.interface`,
+`bc_dir = output_dirs.object`, at least `.`) with
+`emit_boot_artifacts = false`. That also sets `cache_boot_sources = false` in
+`cmdBuild`, disabling source-adjacent `.rhi` caching for driver invocations. `cmdBuild` and
+`emitNative` thread the `ArtifactOutput` plan (`rhi_dir`, `bc_dir`,
+`emit_boot_artifacts`) independently; `null` directory fields preserve the
+native `rhc build` legacy behaviour when no `--artifact-dir` is supplied.
+
+Canonical boot-package modules (detected by source path via
+`bootPackageForSourceModule`, so a user file shadowing a boot-module name
+still counts as user code) are always compiled and linked, but their `.rhi`
+and `.bc` files are suppressed when `emit_boot_artifacts` is false. Package-
+prefixed placement (`<pkg>-<version>/`) is used only for explicit boot-store
+emission, never for ordinary user output directories (GHC driver directories
+or `rhc build --artifact-dir`). The stage-2 bootstrap in `build.zig` opts in
+explicitly with `--emit-boot-artifacts` alongside `--artifact-dir <store>`
+(`rhc build --no-link --artifact-dir <store> --emit-boot-artifacts <prelude>`);
+`rhc build --emit-boot-artifacts` without `--artifact-dir` is rejected with a
+structured CLI diagnostic. In link mode,
+the transient whole-program `.o` is emitted beside `-o` (`<output>.o`) and
+deleted after linking; it is not a durable per-module artifact. Per-module
+artifact names are deterministic (`Main.bc`/`Main.rhi` for top-level modules,
+with dotted user module names becoming subdirectories).
+
 ---
 
 ## `-c` Semantics
@@ -473,10 +517,15 @@ GCC/Clang `-c` object files.
 
 - In `--make` mode, RHC compiles the program and links the final executable
   (the path exercised by the probe harness).
-- In `-c` mode, RHC compiles each requested module into its per-module
-  artifacts (`.rhi` and backend artifacts) without linking, mirroring
-  `rhc build --no-link` and respecting `-outputdir`/`-odir`/`-hidir`/`-stubdir`
-  as the artifact destination.
+- In `-c` mode, RHC compiles each requested module into its deterministic
+  per-module artifacts without linking, mirroring `rhc build --no-link`:
+  `.bc` files go to the object directory (`-odir`, default `.`) and `.rhi`
+  files to the interface directory (`-hidir`, default `.`). `-outputdir`
+  applies GHC's ordered all-directory semantics described above.
+  `-hiedir`/`-stubdir` are validated recorded no-ops (no HIE or stub
+  directories/files are created). Canonical boot-module artifacts are
+  excluded from user output directories. `-c` never produces an executable
+  and rejects `-o`.
 - Cabal's library build path (`GHC.buildLib`) is nevertheless built around
   GHC's `.o`/`.hi` object pipeline and `ghc -c`; mapping `-c` this way is a
   first-class RHC semantic, not a drop-in GHC object-file substitute. Full
@@ -705,6 +754,12 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    `cabal build`), D (residual GHC-version guards) and E (path-filtered CI
    job / upstream Cabal tests) remain follow-ups under #1039. Re-run
    `validate-golden.sh 3.16 --no-network` after #1033/#1050 or patch changes.
+8. **Genuine `.hie` and FFI stub artifact emission**: `-hiedir`/`-stubdir`
+   are accepted, validated and recorded with GHC's ordered semantics, but
+   remain no-ops until RHC produces HIE files and FFI stubs. Emitting real
+   `.hie` files and stubs into those directories is follow-up work once HIE
+   support and the FFI bridge (#344) land (tracked in #1071); `flagHie` stays
+   `False` until then.
 
 ---
 
@@ -713,6 +768,9 @@ Known limitations of this design slice, each tracked by a GitHub issue:
 - Issue #1030 — Cabal compatibility slice: design doc, patch artifact, probe
   harness.
 - Issue #1029 — `rhc` GHC-compatible query flags and driver invocation.
+- Issue #1033 — `--make` import chasing and CLI extension union.
+- Issue #1034 — ordered output directories and boot-artifact exclusion.
+- Issue #1039 — Cabal upstream patches and `cabal-install` wiring.
 - Issue #1040 — GHC-compat driver package-database stack flags.
 - Issue #1050 — `RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH` seeding and
   `-no-global-package-db`.
@@ -721,7 +779,8 @@ Known limitations of this design slice, each tracked by a GitHub issue:
   GHC-compatible package DB protocol), #1039 (compile/validate patches and
   `cabal-install` wiring), #1041 (library builds and package registration),
   #1045 (duplicate/flat package DB policy), #1059 (eager explicit
-  `-package-db` path validation and diagnostics).
+  `-package-db` path validation and diagnostics), #1071 (real HIE/FFI stub
+  artifact emission), #344 (FFI bridge).
 - `docs/decisions/0008-rhc-internal-package-ecosystem.md` — Phase 4 north-star
   and package-tool naming (`rhc-pkg` vision vs implemented `rhc pkg`).
 - `docs/plans/2026-03-31-package-store-design.md` — JSON package store layout.

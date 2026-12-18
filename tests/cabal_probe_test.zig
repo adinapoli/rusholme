@@ -821,6 +821,19 @@ test "cabal probe: --make simple executable smoke" {
     });
     try expectCompileSuccess(compile_result, "rhc --make (Cabal simple executable)");
 
+    // User output directory must hold only user artifacts and the executable:
+    // no boot-package directories or boot-module files (#1034).
+    try tmp.dir.access(testing.io, "dist/build/Main.rhi", .{});
+    try tmp.dir.access(testing.io, "dist/build/Main.bc", .{});
+    var build_dir_handle = try tmp.dir.openDir(testing.io, "dist/build", .{ .iterate = true });
+    defer build_dir_handle.close(testing.io);
+    var entry_it = build_dir_handle.iterate();
+    while (try entry_it.next(testing.io)) |entry| {
+        try testing.expect(entry.kind != .directory);
+        try testing.expect(!std.mem.eql(u8, entry.name, "Prelude.rhi"));
+        try testing.expect(!std.mem.eql(u8, entry.name, "Prelude.bc"));
+    }
+
     const run_argv = [_][]const u8{exe_path};
     const run_result = try process.run(arena, testing.io, .{ .argv = &run_argv });
     const code = switch (run_result.term) {
