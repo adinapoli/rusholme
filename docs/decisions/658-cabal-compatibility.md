@@ -11,9 +11,11 @@
 
 `docs/decisions/0008-rhc-internal-package-ecosystem.md` sets Phase 4 of the
 package ecosystem as Cabal compatibility: users should be able to write
-`compiler: rhc-0.1` in `cabal.project`, Cabal should recognise `rhc` as a
-compiler flavour, and `rhc` should implement enough of the GHC command-line
-surface for Cabal to drive it.
+`compiler: rhc` in `cabal.project` (optionally with
+`with-compiler: <path>`), Cabal should recognise `rhc` as a compiler flavour,
+and `rhc` should implement enough of the GHC command-line surface for Cabal to
+drive it. `compiler:` takes a compiler flavour, not a `CompilerId` (see
+[Flavour Model](#flavour-model)).
 
 Today none of that is true:
 
@@ -127,8 +129,12 @@ prettyShow RHC == "rhc"
 RHC `elem` knownCompilerFlavors
 ```
 
-`compiler: rhc-0.1` in `cabal.project` therefore parses as
-`CompilerId RHC (mkVersion [0, 1])`. The compiled compiler identity is:
+The project setting is `compiler: rhc`, which Cabal parses as a
+`Flag CompilerFlavor` via `explicitEitherParsec` (EOF-required);
+`compiler: rhc-0.1` is rejected there, not parsed as an id. The `rhc-0.1`
+hyphenated form belongs to `CompilerId`'s own `Parsec`/`Pretty` instance
+(`CompilerId RHC (mkVersion [0, 1])`); at configure time Cabal derives the
+compiled identity by probing `rhc --numeric-version`:
 
 ```haskell
 Compiler
@@ -184,7 +190,7 @@ Compiler
 ### GHC-specific Cabal branches added by the companion patches
 
 The patches slice the existing GHC machinery rather than duplicating it.
-Both patches touch the same ten files:
+Both patches touch the same eleven files:
 
 - `Cabal-syntax/src/Distribution/Compiler.hs`: add `RHC` to
   `CompilerFlavor` and `knownCompilerFlavors`; pretty-printing falls through
@@ -220,6 +226,10 @@ Both patches touch the same ten files:
   also adds arms in `configCompiler` and `configCompilerProgDb`; 3.14 has no
   separate functions and keeps its existing `HaskellSuite` dispatch alongside
   `RHC`.
+- `Cabal/src/Distribution/Simple/Setup/Config.hs`: add
+  `(Flag RHC, ([], ["rhc"]), "compile with RHC")` to `configureOptions`'s
+  `choiceOpt`, so `commandShowOptions` emits `--rhc` and the Setup `configure`
+  round-trip selects RHC instead of falling back to GHC.
 - `Cabal/src/Distribution/Simple/GHC/ImplInfo.hs`: add only constant
   `rhcImplInfo` (no `rhcVersionImplInfo`) and an `RHC` case in `getImplInfo`.
   `rhcImplInfo` sets `reportsNoExt = False` to match #1029's
@@ -256,7 +266,7 @@ Both patches touch the same ten files:
 `compilerCompat = []` means `compilerCompatVersion GHC comp` returns `Nothing`,
 and `compilerVersion comp` is RHC's own version (`0.1.0`). The shared GHC build
 plumbing still contains gates that consult those values; they are documented
-here and tracked in #1039 rather than silently assumed to be covered by
+here and tracked in #1039 (slice D) rather than silently assumed to be covered by
 `rhcImplInfo`:
 
 - Response files (3.16 `Program/GHC.hs:runGHCWithResponseFile`): the
@@ -277,8 +287,11 @@ here and tracked in #1039 rather than silently assumed to be covered by
 The companion patch artifact targets Cabal tags `Cabal-v3.14.1.0` and
 `Cabal-v3.16.1.0` separately; each patch is generated against its own pristine
 tree and validated with `patch --dry-run -p1` plus an applied-tree `cmp` check.
-See `contrib/cabal/README.md` (companion artifact) for base tags, apply
-instructions, hunk map and uncompiled review status (#1039).
+Both patches are compile-validated (sub-step A of #1039) against pristine
+`Cabal-syntax` + `Cabal` libraries with GHC 9.12.2 / cabal-install 3.16.1.0
+via `contrib/cabal/validate-patches.sh`; see `contrib/cabal/README.md`
+(companion artifact) for base tags, apply instructions, hunk map, validation
+commands/status and remaining sub-steps B–E (#1039).
 
 ---
 
@@ -551,7 +564,7 @@ all required `--info` keys (including `Project Unit Id`, the toolchain keys,
 once that #1029 contract lands: the query sequence and the `--make` smoke run
 automatically against the installed `zig-out/bin/rhc`. The suite depends on
 `b.getInstallStep()` and is marked `has_side_effects = true` because the
-installed binary is external to the run step's cache key. A future PR (#1039)
+installed binary is external to the run step's cache key. #1039 slice B
 can add Cabal-side golden tests against the patched Cabal library; the probe
 harness stays the fast CI gate for the CLI contract.
 
@@ -599,15 +612,18 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    `rhc pkg dump`/`init`/`update`/`register` with `--package-db`/`--global`/
    `--no-user-*` flags and `InstalledPackageInfo`-compatible output (the
    existing store is JSON/human-readable; #650/#651 design).
-2. **Cabal upstream patch, compilation/validation and `cabal-install` wiring
-   (#1039)**: compile and test the companion patches against real Cabal builds
-   (with `-Wall`), address the residual GHC-version branches documented under
-   [Residual GHC-version branches](#residual-ghc-version-branches), upstream
-   the `RHC` flavour patch, and teach `cabal-install` to select/drive
-   `compiler: rhc-0.1` (also revisit whether a `rhc-pkg` alias is needed). The
-   patches in `contrib/cabal/` are reviewable source artifacts, not compiled
-   here; building Cabal exceeds the focused task budget and is documented in
-   `contrib/cabal/README.md`.
+2. **Cabal upstream patch and `cabal-install` wiring (#1039)**: sub-step A
+   compile-validates both companion patches against pristine `Cabal-syntax` +
+   `Cabal` library builds with `contrib/cabal/validate-patches.sh` (GHC
+   9.12.2 / cabal-install 3.16.1.0). Remaining slices: **B** targeted Cabal
+   golden driver (`classifyCompilerFlavor`, `getImplInfo`, renderer and
+   configure/package-tool argv); **C** rebuild `cabal-install` against the
+   local patched libraries and run an end-to-end simple-executable
+   `cabal build` using `compiler: rhc` / `with-compiler: <path>` (depends on
+   #1038/#1040); **D** address the residual GHC-version branches documented
+   under [Residual GHC-version branches](#residual-ghc-version-branches);
+   **E** add a path-filtered CI job and upstream/full Cabal tests. Also
+   revisit whether a `rhc-pkg` alias is needed.
 3. **Package-DB environment stack parity (follow-up from #1040)**:
    `RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH` environment-derived stack entries and
    `-no-global-package-db` are not emitted by Cabal's stack renderer, so the
@@ -627,8 +643,8 @@ Known limitations of this design slice, each tracked by a GitHub issue:
 6. **ROADMAP sync**: add rows for follow-ups #1032 and #1038–#1041 under Phase
    4 (#658) via the project-planning workflow (this change intentionally does
    not edit `ROADMAP.md`/`DESIGN.md`).
-7. **Cabal-side golden tests (#1039)**: once the patch is compiled against a
-   real Cabal build, add tests proving `configCompilerEx`, `getGhcInfo`,
+7. **Cabal-side golden tests (#1039 slice B)**: now that the patches compile
+   against a real Cabal build, add tests proving `configCompilerEx`, `getGhcInfo`,
    `getExtensions` and the fixed RHC language list accept the patched flavour
    and probe responses.
 

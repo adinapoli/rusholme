@@ -285,10 +285,12 @@ index 86320cc..4b157a7 100644
          [ case flagToMaybe (ghcOptMode opts) of
 diff --git a/Cabal/src/Distribution/Simple/RHC.hs b/Cabal/src/Distribution/Simple/RHC.hs
 new file mode 100644
-index 0000000..178b1a2
+index 0000000..a906d52
 --- /dev/null
 +++ b/Cabal/src/Distribution/Simple/RHC.hs
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,288 @@
++{-# LANGUAGE DataKinds #-}
++{-# LANGUAGE NamedFieldPuns #-}
 +{-# LANGUAGE ScopedTypeVariables #-}
 +
 +-----------------------------------------------------------------------------
@@ -332,7 +334,6 @@ index 0000000..178b1a2
 +import Distribution.Simple.PackageIndex (InstalledPackageIndex)
 +import qualified Distribution.Simple.PackageIndex as PackageIndex
 +import Distribution.Simple.Program
-+import Distribution.Simple.Program.Builtin (rhcPkgProgram, rhcProgram)
 +import qualified Distribution.Simple.Program.Db as ProgramDb
 +import qualified Distribution.Simple.Program.HcPkg as HcPkg
 +import Distribution.Simple.Utils
@@ -341,6 +342,7 @@ index 0000000..178b1a2
 +import Distribution.Verbosity
 +import Distribution.Version
 +import Language.Haskell.Extension (Language (Haskell2010))
++import System.Directory (doesFileExist)
 +import System.FilePath (isRelative)
 +
 +-- | Specialise 'rhcPkgProgram' to the configured @rhc@ executable.
@@ -575,3 +577,13 @@ index 0000000..178b1a2
 +getGlobalPackageDB verbosity rhcProg =
 +  dropWhileEndLE isSpace
 +    `fmap` getProgramOutput verbosity rhcProg ["--print-global-package-db"]
+diff --git a/Cabal/src/Distribution/Simple/Setup/Config.hs b/Cabal/src/Distribution/Simple/Setup/Config.hs
+index 15c1d77..ed6dd2a 100644
+--- a/Cabal/src/Distribution/Simple/Setup/Config.hs
++++ b/Cabal/src/Distribution/Simple/Setup/Config.hs
+@@ -440,4 +440,5 @@ configureOptions showOrParseArgs =
+             , (Flag GHCJS, ([], ["ghcjs"]), "compile with GHCJS")
+             , (Flag UHC, ([], ["uhc"]), "compile with UHC")
++            , (Flag RHC, ([], ["rhc"]), "compile with RHC")
+             , -- "haskell-suite" compiler id string will be replaced
+               -- by a more specific one during the configure stage

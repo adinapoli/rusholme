@@ -301,10 +301,12 @@ index 557ecf0..02365c2 100644
          [ case flagToMaybe (ghcOptMode opts) of
 diff --git a/Cabal/src/Distribution/Simple/RHC.hs b/Cabal/src/Distribution/Simple/RHC.hs
 new file mode 100644
-index 0000000..72c96b3
+index 0000000..0a7006d
 --- /dev/null
 +++ b/Cabal/src/Distribution/Simple/RHC.hs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,287 @@
++{-# LANGUAGE DataKinds #-}
++{-# LANGUAGE NamedFieldPuns #-}
 +{-# LANGUAGE ScopedTypeVariables #-}
 +
 +-----------------------------------------------------------------------------
@@ -347,7 +349,6 @@ index 0000000..72c96b3
 +import Distribution.Simple.PackageIndex (InstalledPackageIndex)
 +import qualified Distribution.Simple.PackageIndex as PackageIndex
 +import Distribution.Simple.Program
-+import Distribution.Simple.Program.Builtin (rhcPkgProgram, rhcProgram)
 +import qualified Distribution.Simple.Program.Db as ProgramDb
 +import qualified Distribution.Simple.Program.HcPkg as HcPkg
 +import Distribution.Simple.Utils
@@ -356,6 +357,7 @@ index 0000000..72c96b3
 +import Distribution.Verbosity
 +import Distribution.Version
 +import Language.Haskell.Extension (Language (Haskell2010))
++import System.Directory (doesFileExist)
 +import System.FilePath (isRelative)
 +
 +-- | Specialise 'rhcPkgProgram' to the configured @rhc@ executable.
@@ -590,3 +592,15 @@ index 0000000..72c96b3
 +getGlobalPackageDB verbosity rhcProg =
 +  dropWhileEndLE isSpace
 +    `fmap` getProgramOutput verbosity rhcProg ["--print-global-package-db"]
+diff --git a/Cabal/src/Distribution/Simple/Setup/Config.hs b/Cabal/src/Distribution/Simple/Setup/Config.hs
+index 729b466..535faaf 100644
+--- a/Cabal/src/Distribution/Simple/Setup/Config.hs
++++ b/Cabal/src/Distribution/Simple/Setup/Config.hs
+@@ -438,6 +438,7 @@ configureOptions showOrParseArgs =
+             [ (Flag GHC, ("g", ["ghc"]), "compile with GHC")
+             , (Flag GHCJS, ([], ["ghcjs"]), "compile with GHCJS")
+             , (Flag UHC, ([], ["uhc"]), "compile with UHC")
++            , (Flag RHC, ([], ["rhc"]), "compile with RHC")
+             ]
+         )
+     , option
