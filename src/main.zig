@@ -230,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
     const user_args = if (args.len > 0) args[1..] else args;
 
     // ── GHC/Cabal-compatible shell (#1029) ──────────────────────────────────
-    if (try tryGhcCompat(allocator, arena_alloc, io, user_args)) return;
+    if (try tryGhcCompat(allocator, arena_alloc, io, user_args, init.environ_map)) return;
 
     // ── Top-level: global flags + subcommand ─────────────────────────────────
     const top_params = comptime clap.parseParamsComptime(
@@ -578,6 +578,43 @@ fn isSubcommandName(arg: []const u8) bool {
     return false;
 }
 
+/// Validate package databases seeded from `RHC_PACKAGE_PATH` or
+/// `GHC_PACKAGE_PATH` (#1050).  Environment-derived paths are checked eagerly
+/// after parsing and before input resolution; explicit `-package-db` paths
+/// keep #1040's best-effort lookup-miss semantics (eager validation tracked
+/// in #1059: https://github.com/adinapoli/rusholme/issues/1059).  Returns an
+/// allocated diagnostic on failure; the caller prints it and exits 1.
+fn validateEnvPackageDbPaths(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: *const rusholme.cli.ghc_compat.DriverOptions,
+) error{OutOfMemory}!?[]const u8 {
+    const source = opts.env_package_db_source orelse return null;
+    for (opts.env_package_db_paths) |path| {
+        const dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
+            return switch (err) {
+                error.FileNotFound => try std.fmt.allocPrint(
+                    allocator,
+                    "rhc: package database '{s}' from {s} does not exist",
+                    .{ path, source },
+                ),
+                error.NotDir => try std.fmt.allocPrint(
+                    allocator,
+                    "rhc: package database '{s}' from {s} is not a directory (single-file package databases are not supported)",
+                    .{ path, source },
+                ),
+                else => try std.fmt.allocPrint(
+                    allocator,
+                    "rhc: cannot open package database '{s}' from {s}: {s}",
+                    .{ path, source, @errorName(err) },
+                ),
+            };
+        };
+        dir.close(io);
+    }
+    return null;
+}
+
 /// Handle the GHC/Cabal-compatible CLI surface (#1029): query flags and
 /// driver-style invocations.  Returns `true` when the invocation was handled
 /// (including exiting on error); `false` leaves it to zig-clap.
@@ -586,6 +623,7 @@ fn tryGhcCompat(
     arena_alloc: std.mem.Allocator,
     io: Io,
     user_args: []const []const u8,
+    environ_map: *const std.process.Environ.Map,
 ) !bool {
     if (!shouldUseGhcCompatDriver(user_args)) return false;
 
@@ -616,7 +654,11 @@ fn tryGhcCompat(
         },
     };
 
-    const parsed = try ghc_compat.parseDriverArgs(arena_alloc, expanded_args);
+    const driver_env = ghc_compat.DriverEnv{
+        .rhc_package_path = environ_map.get("RHC_PACKAGE_PATH"),
+        .ghc_package_path = environ_map.get("GHC_PACKAGE_PATH"),
+    };
+    const parsed = try ghc_compat.parseDriverArgs(arena_alloc, expanded_args, driver_env);
     const opts = switch (parsed) {
         .ok => |o| o,
         .@"error" => |msg| {
@@ -624,6 +666,11 @@ fn tryGhcCompat(
             std.process.exit(1);
         },
     };
+
+    if (try validateEnvPackageDbPaths(arena_alloc, io, &opts)) |msg| {
+        try writeStderrLine(io, msg);
+        std.process.exit(1);
+    }
 
     const resolved = try ghc_compat.resolveInputs(arena_alloc, io, &opts);
     const input_files = switch (resolved) {
@@ -1198,20 +1245,19 @@ fn cmdBuild(
     // module into the canonical store layout. Boot modules from the
     // canonical boot sources land under `<artifact_dir>/<pkg>-<version>/`,
     // arbitrary user modules stay flat at `<artifact_dir>/<Module/Path>.rhi`.
-    // Modules pulled from `--package-db` already have their `.rhi` in the
-    // source db and are skipped (they have no entry in `session.programs`).
+    // Modules loaded from `--package-db` (including preloaded cached
+    // interfaces) have no parsed source entry and already have their `.rhi`
+    // in the source db, so they are skipped: rewriting would clobber the
+    // cached artifact (e.g. when the package DB is the cwd via `"."`).
     if (artifact_dir) |dir| {
         for (module_order) |mod_name| {
-            if (session.programs.get(mod_name) == null) continue; // package-db hit
+            const parsed = session.parsed_modules.get(mod_name) orelse continue; // package-db/cached module
             const iface = session.ifaces.get(mod_name) orelse continue;
             // Prefer the source-declared `module Foo where` name over
             // the path-inferred one so `lib/rhc-prim/RHC/Prim.hs`
             // lands as `RHC/Prim.rhi`, not `lib/rhc-prim/RHC/Prim.rhi`
             // (mirrors the `.bc` stem logic in `emitNative`).
-            const stem_name: []const u8 = if (session.parsed_modules.get(mod_name)) |parsed|
-                parsed.module_name
-            else
-                mod_name;
+            const stem_name: []const u8 = parsed.module_name;
             const package = bootPackageForSourceModule(source_modules, mod_name);
             try writeArtifactRhi(arena_alloc, io, dir, stem_name, iface, package);
         }
@@ -1444,8 +1490,15 @@ fn emitNative(
 
     // Translate each module to a separate LLVM module and emit its bitcode.
     // Per-module .bc files are durable artifacts (kept after linking).
+    // Package-DB/cached modules are not source-parsed in this build; their
+    // bitcode is loaded from `session.cached_bc_paths` below instead of being
+    // re-emitted (which would clobber the cached `.bc` when the package DB is
+    // the cwd, e.g. POSIX empty env / `-package-db .`).
     var llvm_modules = std.ArrayListUnmanaged(llvm.Module).empty;
     for (module_order, per_module_grin) |mod_name, grin_prog| {
+        // Cached package-DB modules are not source-parsed in this build; skip
+        // them here and consume `session.cached_bc_paths` below instead.
+        const parsed = session.parsed_modules.get(mod_name) orelse continue;
         const llvm_mod = translator.translateModuleGrin(mod_name, grin_prog) catch |err| {
             var stderr_buf: [4096]u8 = undefined;
             var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
@@ -1478,10 +1531,7 @@ fn emitNative(
         // the on-disk `.bc` stem so that files given as absolute paths
         // (e.g. `/tmp/Foo.hs`) produce `Foo.bc` rather than the
         // path-mangled `.tmp.Foo.bc` `inferModuleName` would yield (#453).
-        const bc_stem: []const u8 = if (session.parsed_modules.get(mod_name)) |parsed|
-            parsed.module_name
-        else
-            mod_name;
+        const bc_stem: []const u8 = parsed.module_name;
         const bc_path = if (artifact_dir) |dir| blk: {
             const package = bootPackageForSourceModule(source_modules, mod_name);
             const full_stem = try artifactStem(arena_alloc, dir, bc_stem, package);

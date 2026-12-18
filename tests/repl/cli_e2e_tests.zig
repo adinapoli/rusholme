@@ -108,6 +108,38 @@ fn runRhcWithEnv(
     return runExe(allocator, "zig-out/bin/rhc", args, environ_map);
 }
 
+/// Spawn `rhc <args...>` with an explicit child environment map and working
+/// directory.
+fn runRhcWithEnvInDir(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    environ_map: ?*const process.Environ.Map,
+    cwd: []const u8,
+) !ReplResult {
+    const rhc_abs = try Io.Dir.realPathFileAlloc(Io.Dir.cwd(), testing.io, "zig-out/bin/rhc", allocator);
+    defer allocator.free(rhc_abs);
+    return runExeInDir(allocator, rhc_abs, args, environ_map, cwd);
+}
+
+/// Clone the current environment with package-path variables removed so
+/// fixture builds cannot inherit developer shell settings (#1050).
+fn sanitizedPackageEnv(allocator: std.mem.Allocator) !process.Environ.Map {
+    var env = try testing.environ.createMap(allocator);
+    errdefer env.deinit();
+    _ = env.swapRemove("RHC_PACKAGE_PATH");
+    _ = env.swapRemove("GHC_PACKAGE_PATH");
+    return env;
+}
+
+/// Replace the package-path variables in an explicit child env map so tests
+/// do not inherit the developer's shell settings.
+fn setPackagePathEnv(env: *process.Environ.Map, rhc: ?[]const u8, ghc: ?[]const u8) !void {
+    _ = env.swapRemove("RHC_PACKAGE_PATH");
+    _ = env.swapRemove("GHC_PACKAGE_PATH");
+    if (rhc) |value| try env.put("RHC_PACKAGE_PATH", value);
+    if (ghc) |value| try env.put("GHC_PACKAGE_PATH", value);
+}
+
 /// Spawn a compiled program with no arguments and collect its output.
 fn runProgram(allocator: std.mem.Allocator, exe: []const u8) !ReplResult {
     return runExe(allocator, exe, &.{}, null);
@@ -121,6 +153,16 @@ fn runExe(
     args: []const []const u8,
     environ_map: ?*const process.Environ.Map,
 ) !ReplResult {
+    return runExeInDir(allocator, exe, args, environ_map, null);
+}
+
+fn runExeInDir(
+    allocator: std.mem.Allocator,
+    exe: []const u8,
+    args: []const []const u8,
+    environ_map: ?*const process.Environ.Map,
+    cwd: ?[]const u8,
+) !ReplResult {
     const io = testing.io;
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -128,8 +170,10 @@ fn runExe(
     try argv.append(allocator, exe);
     try argv.appendSlice(allocator, args);
 
+    const child_cwd: process.Child.Cwd = if (cwd) |path| .{ .path = path } else .inherit;
     var child = try process.spawn(io, .{
         .argv = argv.items,
+        .cwd = child_cwd,
         .environ_map = environ_map,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -1025,6 +1069,7 @@ test "cli e2e: ghc compat query flags" {
     try expectContains(options.stdout, "--make\n");
     try expectContains(options.stdout, "-O2\n");
     try expectContains(options.stdout, "-package-db\n");
+    try expectContains(options.stdout, "-no-global-package-db\n");
     try expectContains(options.stdout, "-c\n");
     try testing.expectEqualStrings("", options.stderr);
 }
@@ -1127,15 +1172,6 @@ test "cli e2e: ghc compat response-file --make builds runnable executable" {
     try tmp.dir.access(io, "build/Helper.bc", .{});
 }
 
-fn expectGhcCompatBuildOutput(
-    allocator: std.mem.Allocator,
-    build_args: []const []const u8,
-    exe: []const u8,
-    expected_stdout: []const u8,
-) !void {
-    return expectGhcCompatBuildOutputWithEnv(allocator, build_args, null, exe, expected_stdout);
-}
-
 fn expectGhcCompatBuildOutputWithEnv(
     allocator: std.mem.Allocator,
     build_args: []const []const u8,
@@ -1209,8 +1245,10 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
         .{ .src = lib1_src, .db = db1, .rhi = "db1/Lib.rhi", .bc = "db1/Lib.bc" },
         .{ .src = lib2_src, .db = db2, .rhi = "db2/Lib.rhi", .bc = "db2/Lib.bc" },
     };
+    var fixture_env = try sanitizedPackageEnv(allocator);
+    defer fixture_env.deinit();
     for (lib_dbs) |lib| {
-        const compile = try runRhc(allocator, &.{ "-package-env=-", "-c", "-outputdir", lib.db, "-O0", lib.src });
+        const compile = try runRhcWithEnv(allocator, &.{ "-package-env=-", "-c", "-outputdir", lib.db, "-O0", lib.src }, &fixture_env);
         defer compile.deinit(allocator);
         if (compile.term.exited != 0) {
             std.debug.print("rhc -c failed for {s} ({any})\nstdout: {s}\nstderr: {s}\n", .{ lib.src, compile.term, compile.stdout, compile.stderr });
@@ -1233,7 +1271,7 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
     defer allocator.free(user_db);
     try tmp.dir.createDirPath(io, user_db_rel);
 
-    var user_env = try testing.environ.createMap(allocator);
+    var user_env = try sanitizedPackageEnv(allocator);
     defer user_env.deinit();
     try user_env.put("HOME", home_dir);
 
@@ -1263,7 +1301,7 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
     const exe_cleared = try std.fs.path.join(allocator, &.{ dir, "exe-cleared" });
     defer allocator.free(exe_cleared);
 
-    try expectGhcCompatBuildOutput(allocator, &.{
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
         "--make",
         "-package-env=-",
         "-clear-package-db",
@@ -1275,9 +1313,9 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
         main_path,
         "-o",
         exe_second,
-    }, exe_second, "second-db\n");
+    }, &fixture_env, exe_second, "second-db\n");
 
-    try expectGhcCompatBuildOutput(allocator, &.{
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
         "--make",
         "-package-env=-",
         "-clear-package-db",
@@ -1289,7 +1327,7 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
         main_path,
         "-o",
         exe_first,
-    }, exe_first, "first-db\n");
+    }, &fixture_env, exe_first, "first-db\n");
 
     try expectGhcCompatBuildOutputWithEnv(allocator, &.{
         "--make",
@@ -1333,7 +1371,7 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
         exe_user_readded,
     }, &user_env, exe_user_readded, "user-db\n");
 
-    const cleared = try runRhc(allocator, &.{
+    const cleared = try runRhcWithEnv(allocator, &.{
         "--make",
         "-package-env=-",
         "-package-db",
@@ -1344,11 +1382,349 @@ test "cli e2e: ghc compat package-db stack flags resolve ordered package databas
         main_path,
         "-o",
         exe_cleared,
-    });
+    }, &fixture_env);
     defer cleared.deinit(allocator);
     try testing.expectEqual(process.Child.Term{ .exited = 1 }, cleared.term);
     try expectContains(cleared.stderr, "Lib");
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-cleared", .{}));
+}
+
+test "cli e2e: ghc compat package-path env and -no-global-package-db" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, "lib1");
+    try tmp.dir.createDirPath(io, "lib2");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib1/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"first-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib2/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"second-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/Main.hs",
+        .data = "module Main where\n\nimport Lib\n\nmain :: IO ()\nmain = putStrLn value\n",
+    });
+
+    const lib1_src = try std.fs.path.join(allocator, &.{ dir, "lib1", "Lib.hs" });
+    defer allocator.free(lib1_src);
+    const lib2_src = try std.fs.path.join(allocator, &.{ dir, "lib2", "Lib.hs" });
+    defer allocator.free(lib2_src);
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "src", "Main.hs" });
+    defer allocator.free(main_path);
+    const db1 = try std.fs.path.join(allocator, &.{ dir, "db1" });
+    defer allocator.free(db1);
+    const db2 = try std.fs.path.join(allocator, &.{ dir, "db2" });
+    defer allocator.free(db2);
+
+    const libs = [_]struct { src: []const u8, db: []const u8, rhi: []const u8, bc: []const u8 }{
+        .{ .src = lib1_src, .db = db1, .rhi = "db1/Lib.rhi", .bc = "db1/Lib.bc" },
+        .{ .src = lib2_src, .db = db2, .rhi = "db2/Lib.rhi", .bc = "db2/Lib.bc" },
+    };
+    var env = try sanitizedPackageEnv(allocator);
+    defer env.deinit();
+    for (libs) |lib| {
+        const compile = try runRhcWithEnv(allocator, &.{ "-package-env=-", "-c", "-outputdir", lib.db, "-O0", lib.src }, &env);
+        defer compile.deinit(allocator);
+        if (compile.term.exited != 0) {
+            std.debug.print("rhc -c failed for {s} ({any})\nstdout: {s}\nstderr: {s}\n", .{ lib.src, compile.term, compile.stdout, compile.stderr });
+            return error.TestUnexpectedResult;
+        }
+        try tmp.dir.access(io, lib.rhi, .{});
+        try tmp.dir.access(io, lib.bc, .{});
+    }
+
+    const sep: u8 = if (builtin.os.tag == .windows) ';' else ':';
+    const db1_db2 = try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ db1, sep, db2 });
+    defer allocator.free(db1_db2);
+    const db2_db1 = try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ db2, sep, db1 });
+    defer allocator.free(db2_db1);
+    const db2_trailing = try std.fmt.allocPrint(allocator, "{s}{c}", .{ db2, sep });
+    defer allocator.free(db2_trailing);
+
+    // GHC_PACKAGE_PATH entries are ordered top-to-bottom (first wins).
+    try setPackagePathEnv(&env, null, db1_db2);
+    const exe_env_first = try std.fs.path.join(allocator, &.{ dir, "exe-env-first" });
+    defer allocator.free(exe_env_first);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_env_first,
+    }, &env, exe_env_first, "first-db\n");
+
+    try setPackagePathEnv(&env, null, db2_db1);
+    const exe_env_second = try std.fs.path.join(allocator, &.{ dir, "exe-env-second" });
+    defer allocator.free(exe_env_second);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_env_second,
+    }, &env, exe_env_second, "second-db\n");
+
+    // RHC_PACKAGE_PATH takes precedence over GHC_PACKAGE_PATH.
+    try setPackagePathEnv(&env, db2, db1);
+    const exe_rhc_precedence = try std.fs.path.join(allocator, &.{ dir, "exe-rhc-precedence" });
+    defer allocator.free(exe_rhc_precedence);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_rhc_precedence,
+    }, &env, exe_rhc_precedence, "second-db\n");
+
+    // Even an empty RHC_PACKAGE_PATH overrides GHC_PACKAGE_PATH: POSIX maps the
+    // empty value to "." and replaces the default stack, so db1 is not loaded.
+    // Run from a clean cwd so "." cannot discover nested legacy flat artifacts
+    // (the test tree's own temp DBs live under the worktree .zig-cache).
+    try tmp.dir.createDirPath(io, "clean-cwd");
+    const clean_cwd = try std.fs.path.join(allocator, &.{ dir, "clean-cwd" });
+    defer allocator.free(clean_cwd);
+    try setPackagePathEnv(&env, "", db1);
+    const exe_empty_rhc = try std.fs.path.join(allocator, &.{ dir, "exe-empty-rhc" });
+    defer allocator.free(exe_empty_rhc);
+    const empty_rhc = try runRhcWithEnvInDir(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_empty_rhc,
+    }, &env, clean_cwd);
+    defer empty_rhc.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, empty_rhc.term);
+    try testing.expectEqual(@as(usize, 0), empty_rhc.stdout.len);
+    try expectContains(empty_rhc.stderr, "Lib");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-empty-rhc", .{}));
+
+    // Explicit -package-db pushes after env entries, so it shadows them.
+    try setPackagePathEnv(&env, null, db1);
+    const exe_cli_shadows = try std.fs.path.join(allocator, &.{ dir, "exe-cli-shadows" });
+    defer allocator.free(exe_cli_shadows);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-package-db", db2, "-O0", main_path, "-o", exe_cli_shadows,
+    }, &env, exe_cli_shadows, "second-db\n");
+
+    try setPackagePathEnv(&env, null, db2);
+    const exe_cli_first = try std.fs.path.join(allocator, &.{ dir, "exe-cli-first" });
+    defer allocator.free(exe_cli_first);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-package-db", db1, "-O0", main_path, "-o", exe_cli_first,
+    }, &env, exe_cli_first, "first-db\n");
+
+    // A trailing separator appends the default global DB below env entries.
+    try setPackagePathEnv(&env, null, db2_trailing);
+    const exe_trailing = try std.fs.path.join(allocator, &.{ dir, "exe-trailing" });
+    defer allocator.free(exe_trailing);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_trailing,
+    }, &env, exe_trailing, "second-db\n");
+
+    // -clear-package-db clears env-derived entries and suppresses validation.
+    const bad_env_db = try std.fs.path.join(allocator, &.{ dir, "missing-env-db" });
+    defer allocator.free(bad_env_db);
+    try setPackagePathEnv(&env, null, bad_env_db);
+    const exe_cleared = try std.fs.path.join(allocator, &.{ dir, "exe-cleared-env" });
+    defer allocator.free(exe_cleared);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-clear-package-db", "-package-db", db1, "-O0", main_path, "-o", exe_cleared,
+    }, &env, exe_cleared, "first-db\n");
+
+    // -no-global-package-db is accepted alongside env-seeded databases.
+    // Removal of every `.global` entry and re-addition via a later
+    // -global-package-db are asserted in the unit test
+    // "ghc_compat: parseDriverArgs handles -no-global-package-db sequentially".
+    try setPackagePathEnv(&env, null, db1);
+    const exe_no_global = try std.fs.path.join(allocator, &.{ dir, "exe-no-global" });
+    defer allocator.free(exe_no_global);
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make", "-no-global-package-db", "-O0", main_path, "-o", exe_no_global,
+    }, &env, exe_no_global, "first-db\n");
+
+    // Missing env DB: structured diagnostic, empty stdout, no executable.
+    try setPackagePathEnv(&env, null, bad_env_db);
+    const exe_missing_env = try std.fs.path.join(allocator, &.{ dir, "exe-missing-env" });
+    defer allocator.free(exe_missing_env);
+    const missing_env = try runRhcWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_missing_env,
+    }, &env);
+    defer missing_env.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, missing_env.term);
+    try testing.expectEqual(@as(usize, 0), missing_env.stdout.len);
+    const expected_missing = try std.fmt.allocPrint(
+        allocator,
+        "rhc: package database '{s}' from GHC_PACKAGE_PATH does not exist\n",
+        .{bad_env_db},
+    );
+    defer allocator.free(expected_missing);
+    try testing.expectEqualStrings(expected_missing, missing_env.stderr);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-missing-env", .{}));
+
+    // Regular-file env DB: single-file package databases are rejected eagerly.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-a-db", .data = "not a directory\n" });
+    const file_db = try std.fs.path.join(allocator, &.{ dir, "not-a-db" });
+    defer allocator.free(file_db);
+    try setPackagePathEnv(&env, file_db, null);
+    const exe_file_env = try std.fs.path.join(allocator, &.{ dir, "exe-file-env" });
+    defer allocator.free(exe_file_env);
+    const file_env = try runRhcWithEnv(allocator, &.{
+        "--make", "-O0", main_path, "-o", exe_file_env,
+    }, &env);
+    defer file_env.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, file_env.term);
+    try testing.expectEqual(@as(usize, 0), file_env.stdout.len);
+    const expected_file = try std.fmt.allocPrint(
+        allocator,
+        "rhc: package database '{s}' from RHC_PACKAGE_PATH is not a directory (single-file package databases are not supported)\n",
+        .{file_db},
+    );
+    defer allocator.free(expected_file);
+    try testing.expectEqualStrings(expected_file, file_env.stderr);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-file-env", .{}));
+}
+
+test "cli e2e: ghc compat cwd flat package DB preserves cached artifacts" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"cwd-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/Main.hs",
+        .data = "module Main where\n\nimport Lib\n\nmain :: IO ()\nmain = putStrLn value\n",
+    });
+    const lib_src = try std.fs.path.join(allocator, &.{ dir, "lib", "Lib.hs" });
+    defer allocator.free(lib_src);
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "src", "Main.hs" });
+    defer allocator.free(main_path);
+    const db = try std.fs.path.join(allocator, &.{ dir, "db" });
+    defer allocator.free(db);
+
+    var env = try sanitizedPackageEnv(allocator);
+    defer env.deinit();
+
+    const compile = try runRhcWithEnv(allocator, &.{ "-package-env=-", "-c", "-outputdir", db, "-O0", lib_src }, &env);
+    defer compile.deinit(allocator);
+    if (compile.term.exited != 0) {
+        std.debug.print("rhc -c failed for {s} ({any})\nstdout: {s}\nstderr: {s}\n", .{ lib_src, compile.term, compile.stdout, compile.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try tmp.dir.access(io, "db/Lib.rhi", .{});
+    try tmp.dir.access(io, "db/Lib.bc", .{});
+
+    const lib_rhi_before = try tmp.dir.readFileAlloc(io, "db/Lib.rhi", allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(lib_rhi_before);
+    const lib_bc_before = try tmp.dir.readFileAlloc(io, "db/Lib.bc", allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(lib_bc_before);
+
+    const cached_artifacts = struct {
+        fn expectUnchanged(
+            tmp_dir: *std.testing.TmpDir,
+            alloc: std.mem.Allocator,
+            test_io: Io,
+            rhi_before: []const u8,
+            bc_before: []const u8,
+        ) !void {
+            const rhi_after = try std.Io.Dir.readFileAlloc(tmp_dir.dir, test_io, "db/Lib.rhi", alloc, .limited(16 * 1024 * 1024));
+            defer alloc.free(rhi_after);
+            if (rhi_after.len != rhi_before.len or !std.mem.eql(u8, rhi_after, rhi_before)) {
+                std.debug.print("db/Lib.rhi changed: {d} -> {d} bytes\n", .{ rhi_before.len, rhi_after.len });
+                return error.TestUnexpectedResult;
+            }
+            const bc_after = try std.Io.Dir.readFileAlloc(tmp_dir.dir, test_io, "db/Lib.bc", alloc, .limited(16 * 1024 * 1024));
+            defer alloc.free(bc_after);
+            if (bc_after.len != bc_before.len or !std.mem.eql(u8, bc_after, bc_before)) {
+                std.debug.print("db/Lib.bc changed: {d} -> {d} bytes\n", .{ bc_before.len, bc_after.len });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    if (builtin.os.tag != .windows) {
+        const missing_ghc = try std.fs.path.join(allocator, &.{ dir, "missing-ghc-db" });
+        defer allocator.free(missing_ghc);
+        const exe_rhc_empty = try std.fs.path.join(allocator, &.{ dir, "exe-rhc-empty" });
+        defer allocator.free(exe_rhc_empty);
+        const exe_ghc_empty = try std.fs.path.join(allocator, &.{ dir, "exe-ghc-empty" });
+        defer allocator.free(exe_ghc_empty);
+        // POSIX empty values map to `.`: RHC_PACKAGE_PATH="" wins over a bad
+        // GHC_PACKAGE_PATH and loads the flat DB from the current directory.
+        try setPackagePathEnv(&env, "", missing_ghc);
+        const rhc_empty = try runRhcWithEnvInDir(allocator, &.{
+            "--make", "-O0", main_path, "-o", exe_rhc_empty,
+        }, &env, db);
+        defer rhc_empty.deinit(allocator);
+        if (rhc_empty.term.exited != 0) {
+            std.debug.print("rhc cwd build failed with empty RHC_PACKAGE_PATH ({any})\nstdout: {s}\nstderr: {s}\n", .{ rhc_empty.term, rhc_empty.stdout, rhc_empty.stderr });
+            return error.TestUnexpectedResult;
+        }
+        const run_rhc = try runProgram(allocator, exe_rhc_empty);
+        defer run_rhc.deinit(allocator);
+        try testing.expectEqual(process.Child.Term{ .exited = 0 }, run_rhc.term);
+        try testing.expectEqualStrings("cwd-db\n", run_rhc.stdout);
+        try cached_artifacts.expectUnchanged(&tmp, allocator, io, lib_rhi_before, lib_bc_before);
+
+        try setPackagePathEnv(&env, null, "");
+        const ghc_empty = try runRhcWithEnvInDir(allocator, &.{
+            "--make", "-O0", main_path, "-o", exe_ghc_empty,
+        }, &env, db);
+        defer ghc_empty.deinit(allocator);
+        if (ghc_empty.term.exited != 0) {
+            std.debug.print("rhc cwd build failed with empty GHC_PACKAGE_PATH ({any})\nstdout: {s}\nstderr: {s}\n", .{ ghc_empty.term, ghc_empty.stdout, ghc_empty.stderr });
+            return error.TestUnexpectedResult;
+        }
+        const run_ghc = try runProgram(allocator, exe_ghc_empty);
+        defer run_ghc.deinit(allocator);
+        try testing.expectEqual(process.Child.Term{ .exited = 0 }, run_ghc.term);
+        try testing.expectEqualStrings("cwd-db\n", run_ghc.stdout);
+        try cached_artifacts.expectUnchanged(&tmp, allocator, io, lib_rhi_before, lib_bc_before);
+    }
+
+    // Explicit `-package-db .` from the cwd DB with compile-only emission into
+    // a separate outputdir: cached Lib must not be re-emitted there, and the
+    // DB artifacts stay untouched.
+    try setPackagePathEnv(&env, null, null);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir, "out" });
+    defer allocator.free(out_dir);
+    const c_result = try runRhcWithEnvInDir(allocator, &.{
+        "-clear-package-db", "-package-db", ".", "-c", "-outputdir", out_dir, "-O0", main_path,
+    }, &env, db);
+    defer c_result.deinit(allocator);
+    if (c_result.term.exited != 0) {
+        std.debug.print("rhc -c cwd build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ c_result.term, c_result.stdout, c_result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try tmp.dir.access(io, "out/Main.bc", .{});
+    try tmp.dir.access(io, "out/Main.rhi", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/Lib.bc", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/Lib.rhi", .{}));
+    try cached_artifacts.expectUnchanged(&tmp, allocator, io, lib_rhi_before, lib_bc_before);
+
+    // Building from a separate cwd with the DB passed by path must not emit
+    // spurious cached-module artifacts into the cwd.
+    try tmp.dir.createDirPath(io, "work");
+    const work = try std.fs.path.join(allocator, &.{ dir, "work" });
+    defer allocator.free(work);
+    const exe_work = try std.fs.path.join(allocator, &.{ dir, "exe-work" });
+    defer allocator.free(exe_work);
+    const work_build = try runRhcWithEnvInDir(allocator, &.{
+        "-clear-package-db", "-package-db", db, "--make", "-O0", main_path, "-o", exe_work,
+    }, &env, work);
+    defer work_build.deinit(allocator);
+    if (work_build.term.exited != 0) {
+        std.debug.print("rhc work-cwd build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ work_build.term, work_build.stdout, work_build.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run_work = try runProgram(allocator, exe_work);
+    defer run_work.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run_work.term);
+    try testing.expectEqualStrings("cwd-db\n", run_work.stdout);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/Lib.bc", .{}));
+    try cached_artifacts.expectUnchanged(&tmp, allocator, io, lib_rhi_before, lib_bc_before);
 }
 
 test "cli e2e: ghc compat -user-package-db fails when HOME is unset" {

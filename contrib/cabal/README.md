@@ -175,13 +175,19 @@ end-to-end `cabal build` works yet.
   `RHC.getInstalledPackages` / `getPackageDBContents` use `HcPkg` with
   `rhcHcPkgInfo` (`rhc pkg ...`) and therefore cannot read a populated RHC
   store end-to-end until #1038 lands.
-- **Package DB flags (#1040)**: `rhc` implements the GHC package-database
-  stack flags `-package-db`, `-clear-package-db`, `-global-package-db`,
-  `-user-package-db` and `-no-user-package-db` with sequential stack
-  semantics (later entries shadow earlier ones) and the default stack
-  `[GlobalPackageDB]` (no implicit user database). Environment-derived stack
-  entries (`RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH`) and `-no-global-package-db`
-  remain follow-ups (#1050).
+- **Package DB flags (#1040, #1050)**: `rhc` implements the GHC
+  package-database stack flags `-package-db`, `-clear-package-db`,
+  `-global-package-db`, `-user-package-db`, `-no-user-package-db` and
+  `-no-global-package-db` with sequential stack semantics (later entries
+  shadow earlier ones) and the default stack `[GlobalPackageDB]` (no implicit
+  user database). The stack is seeded from `RHC_PACKAGE_PATH`, falling back to
+  `GHC_PACKAGE_PATH` (top-to-bottom entries, trailing separator appends the
+  default global DB, POSIX empty components map to `.`); env-derived paths are
+  validated eagerly with structured diagnostics, while explicit `-package-db`
+  paths keep best-effort lookup-miss semantics (eager validation tracked in
+  #1059). Env entries are specific
+  artifact-directory paths (not `package.conf.d`, which remains #1038), and
+  `-clear-package-db` clears them and their validation metadata.
 - **Visibility and unit-id enforcement (#1032)**: `-hide-all-packages`,
   `-package`, `-package-id` and `-this-unit-id` are enforced against
   descriptor-backed package databases plus the shared boot manifest fallback:
