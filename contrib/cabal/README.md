@@ -108,10 +108,13 @@ end-to-end `cabal build` works yet.
   `RHC.getInstalledPackages` / `getPackageDBContents` use `HcPkg` with
   `rhcHcPkgInfo` (`rhc pkg ...`) and therefore cannot read a populated RHC
   store end-to-end until #1038 lands.
-- **Package DB flags (#1040)**: `rhc` #1029 covers `-package-db` and
-  `-no-user-package-db`, but not `-clear-package-db`, `-global-package-db` or
-  `-user-package-db`; either extend `rhc` or normalise the stack in the
-  patched RHC renderer (recommended: extend `rhc`).
+- **Package DB flags (#1040)**: `rhc` implements the GHC package-database
+  stack flags `-package-db`, `-clear-package-db`, `-global-package-db`,
+  `-user-package-db` and `-no-user-package-db` with sequential stack
+  semantics (later entries shadow earlier ones) and the default stack
+  `[GlobalPackageDB]` (no implicit user database). Environment-derived stack
+  entries (`RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH`) and `-no-global-package-db`
+  remain follow-ups (#1050).
 - **Visibility and unit-id enforcement (#1032)**: #1029 parses
   `-hide-all-packages`, `-package`, `-package-id`, `-this-unit-id` and
   `-no-user-package-db` but does not enforce package visibility or unit-id

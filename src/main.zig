@@ -162,9 +162,10 @@ fn getControlMonadPath() []const u8 {
 /// Points at `zig-out/lib/rhc-store/` (or wherever
 /// `-Ddefault-package-db=<path>` was set at build time).  Populated by
 /// the stage-2 bootstrap step in `build.zig` with pre-built boot
-/// module `.rhi`+`.bc` artifacts.  Prepended to the user's
-/// `--package-db` list at startup so user `rhc build` invocations
-/// resolve imports through cached interfaces.
+/// module `.rhi`+`.bc` artifacts.  Appended after the user's
+/// `--package-db` paths by `rhc build` (so it is searched last) and used as
+/// the `.global` package database by the GHC-compat driver stack, so user
+/// invocations resolve imports through cached interfaces.
 ///
 /// At runtime the directory may not exist (clean tree, no
 /// `zig build bootstrap` yet) — `tryLoadFromPackageDbs` swallows
@@ -520,6 +521,11 @@ pub fn main(init: std.process.Init) !void {
             else
                 rusholme.backend.grin_to_llvm.RtsBackend.arena;
 
+            const default_db = getDefaultPackageDb();
+            var build_package_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
+            try build_package_dbs.appendSlice(arena_alloc, build_res.args.@"package-db");
+            if (default_db.len > 0) try build_package_dbs.append(arena_alloc, default_db);
+
             return cmdBuild(
                 allocator,
                 io,
@@ -527,7 +533,7 @@ pub fn main(init: std.process.Init) !void {
                 out,
                 backend_kind,
                 build_res.args.repl != 0,
-                build_res.args.@"package-db",
+                build_package_dbs.items,
                 opt_level,
                 rts_backend,
                 build_res.args.@"artifact-dir",
@@ -632,6 +638,43 @@ fn tryGhcCompat(
     const artifact_dir = opts.obj_dir orelse opts.output_dir;
     const no_link = opts.mode == .compile_only or opts.no_link;
 
+    var user_package_db: ?[]const u8 = null;
+    for (opts.package_db_stack) |db| {
+        switch (db) {
+            .user => {
+                user_package_db = rusholme.packages.store.defaultPath(arena_alloc) catch |err| {
+                    var msg_buf: [256]u8 = undefined;
+                    const msg = switch (err) {
+                        error.HomeDirectoryUnset => "rhc: cannot resolve user package database: HOME is not set",
+                        else => std.fmt.bufPrint(
+                            &msg_buf,
+                            "rhc: cannot resolve user package database: {s}",
+                            .{@errorName(err)},
+                        ) catch "rhc: cannot resolve user package database",
+                    };
+                    try writeStderrLine(io, msg);
+                    std.process.exit(1);
+                };
+                break;
+            },
+            .global, .specific => {},
+        }
+    }
+
+    const resolved_dbs = try ghc_compat.resolvePackageDbSearchPaths(
+        arena_alloc,
+        opts.package_db_stack,
+        default_pkg_db,
+        user_package_db,
+    );
+    const package_db_paths = switch (resolved_dbs) {
+        .ok => |paths| paths,
+        .@"error" => |msg| {
+            try writeStderrLine(io, msg);
+            std.process.exit(1);
+        },
+    };
+
     try cmdBuild(
         allocator,
         io,
@@ -639,7 +682,7 @@ fn tryGhcCompat(
         out,
         .native,
         false,
-        opts.package_dbs,
+        package_db_paths,
         opt_level,
         .arena,
         artifact_dir,
@@ -1090,19 +1133,14 @@ fn cmdBuild(
 
     const compile_env_mod = rusholme.modules.compile_env;
 
-    // Prepend the baked-in default package db so user `rhc build` picks up
-    // pre-built boot artifacts without needing an explicit
-    // `--package-db zig-out/lib/rhc-store` flag.  User-supplied
-    // `--package-db` paths still take precedence on lookup ties because the
-    // default is searched last (first-match-wins in tryLoadFromPackageDbs).
-    var effective_pkg_dbs: std.ArrayListUnmanaged([]const u8) = .empty;
-    try effective_pkg_dbs.appendSlice(arena_alloc, package_dbs);
-    const default_db = getDefaultPackageDb();
-    if (default_db.len > 0) try effective_pkg_dbs.append(arena_alloc, default_db);
+    // Package-database policy belongs to the CLI caller: `rhc build` appends
+    // the default global DB after user `--package-db` paths, while the
+    // GHC-compat driver resolves its ordered stack flags (#1040).
+    // `cmdBuild` searches exactly the paths it is handed.
 
     // Boot Prelude stack (unless `--no-boot`) + the user's files, with
     // monotonic file_ids. See `assembleSourceModules`. We still source-prepend
-    // the boot stack even when `effective_pkg_dbs` carries `.rhi`/`.bc`
+    // the boot stack even when `package_dbs` carries `.rhi`/`.bc`
     // artifacts: the LLVM tag registry and `__rhc_force` module are built from
     // the *fresh* per-module GRIN, and cached modules contribute none, so a
     // cache-only force module would be incomplete and fail to link (full
@@ -1110,7 +1148,7 @@ fn cmdBuild(
     // https://github.com/adinapoli/rusholme/issues/840).
     const source_modules = try assembleSourceModules(arena_alloc, io, file_paths, no_boot, artifact_dir == null);
 
-    var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, effective_pkg_dbs.items);
+    var session_result = try compile_env_mod.compileProgram(arena_alloc, io, source_modules, package_dbs);
     var session = &session_result.env;
     defer session.deinit();
 

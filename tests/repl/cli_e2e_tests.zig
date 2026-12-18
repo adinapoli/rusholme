@@ -20,6 +20,7 @@
 //! Unit tests in repl_tests.zig cover the compilation checks.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const process = std.process;
 const Io = std.Io;
@@ -1124,6 +1125,275 @@ test "cli e2e: ghc compat response-file --make builds runnable executable" {
 
     try tmp.dir.access(io, "build/Main.bc", .{});
     try tmp.dir.access(io, "build/Helper.bc", .{});
+}
+
+fn expectGhcCompatBuildOutput(
+    allocator: std.mem.Allocator,
+    build_args: []const []const u8,
+    exe: []const u8,
+    expected_stdout: []const u8,
+) !void {
+    return expectGhcCompatBuildOutputWithEnv(allocator, build_args, null, exe, expected_stdout);
+}
+
+fn expectGhcCompatBuildOutputWithEnv(
+    allocator: std.mem.Allocator,
+    build_args: []const []const u8,
+    environ_map: ?*const process.Environ.Map,
+    exe: []const u8,
+    expected_stdout: []const u8,
+) !void {
+    const build = try runRhcWithEnv(allocator, build_args, environ_map);
+    defer build.deinit(allocator);
+    switch (build.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("rhc build failed for {any} (exit {d})\nstdout: {s}\nstderr: {s}\n", .{ build_args, code, build.stdout, build.stderr });
+            return error.TestUnexpectedResult;
+        },
+        else => {
+            std.debug.print("rhc build terminated abnormally for {any}: {any}\nstderr: {s}\n", .{ build_args, build.term, build.stderr });
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const run = try runProgram(allocator, exe);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings(expected_stdout, run.stdout);
+}
+
+test "cli e2e: ghc compat package-db stack flags resolve ordered package databases" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, "lib1");
+    try tmp.dir.createDirPath(io, "lib2");
+    try tmp.dir.createDirPath(io, "lib3");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib1/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"first-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib2/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"second-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib3/Lib.hs",
+        .data = "module Lib where\n\nvalue = \"user-db\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/Main.hs",
+        .data = "module Main where\n\nimport Lib\n\nmain :: IO ()\nmain = putStrLn value\n",
+    });
+
+    const lib1_src = try std.fs.path.join(allocator, &.{ dir, "lib1", "Lib.hs" });
+    defer allocator.free(lib1_src);
+    const lib2_src = try std.fs.path.join(allocator, &.{ dir, "lib2", "Lib.hs" });
+    defer allocator.free(lib2_src);
+    const lib3_src = try std.fs.path.join(allocator, &.{ dir, "lib3", "Lib.hs" });
+    defer allocator.free(lib3_src);
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "src", "Main.hs" });
+    defer allocator.free(main_path);
+    const db1 = try std.fs.path.join(allocator, &.{ dir, "db1" });
+    defer allocator.free(db1);
+    const db2 = try std.fs.path.join(allocator, &.{ dir, "db2" });
+    defer allocator.free(db2);
+
+    const lib_dbs = [_]struct { src: []const u8, db: []const u8, rhi: []const u8, bc: []const u8 }{
+        .{ .src = lib1_src, .db = db1, .rhi = "db1/Lib.rhi", .bc = "db1/Lib.bc" },
+        .{ .src = lib2_src, .db = db2, .rhi = "db2/Lib.rhi", .bc = "db2/Lib.bc" },
+    };
+    for (lib_dbs) |lib| {
+        const compile = try runRhc(allocator, &.{ "-package-env=-", "-c", "-outputdir", lib.db, "-O0", lib.src });
+        defer compile.deinit(allocator);
+        if (compile.term.exited != 0) {
+            std.debug.print("rhc -c failed for {s} ({any})\nstdout: {s}\nstderr: {s}\n", .{ lib.src, compile.term, compile.stdout, compile.stderr });
+            return error.TestUnexpectedResult;
+        }
+        try tmp.dir.access(io, lib.rhi, .{});
+        try tmp.dir.access(io, lib.bc, .{});
+    }
+
+    const home_dir = try std.fs.path.join(allocator, &.{ dir, "home" });
+    defer allocator.free(home_dir);
+    const platform_tag = try std.fmt.allocPrint(allocator, "{s}-{s}-0.1.0", .{
+        @tagName(builtin.cpu.arch),
+        @tagName(builtin.os.tag),
+    });
+    defer allocator.free(platform_tag);
+    const user_db_rel = try std.fmt.allocPrint(allocator, "home/.rhc/store/{s}", .{platform_tag});
+    defer allocator.free(user_db_rel);
+    const user_db = try std.fs.path.join(allocator, &.{ dir, user_db_rel });
+    defer allocator.free(user_db);
+    try tmp.dir.createDirPath(io, user_db_rel);
+
+    var user_env = try testing.environ.createMap(allocator);
+    defer user_env.deinit();
+    try user_env.put("HOME", home_dir);
+
+    const user_compile = try runRhcWithEnv(allocator, &.{ "-package-env=-", "-c", "-outputdir", user_db, "-O0", lib3_src }, &user_env);
+    defer user_compile.deinit(allocator);
+    if (user_compile.term.exited != 0) {
+        std.debug.print("rhc -c failed for user store ({any})\nstdout: {s}\nstderr: {s}\n", .{ user_compile.term, user_compile.stdout, user_compile.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const user_rhi_rel = try std.fs.path.join(allocator, &.{ user_db_rel, "Lib.rhi" });
+    defer allocator.free(user_rhi_rel);
+    const user_bc_rel = try std.fs.path.join(allocator, &.{ user_db_rel, "Lib.bc" });
+    defer allocator.free(user_bc_rel);
+    try tmp.dir.access(io, user_rhi_rel, .{});
+    try tmp.dir.access(io, user_bc_rel, .{});
+
+    const exe_second = try std.fs.path.join(allocator, &.{ dir, "exe-second" });
+    defer allocator.free(exe_second);
+    const exe_first = try std.fs.path.join(allocator, &.{ dir, "exe-first" });
+    defer allocator.free(exe_first);
+    const exe_user_shadow = try std.fs.path.join(allocator, &.{ dir, "exe-user-shadow" });
+    defer allocator.free(exe_user_shadow);
+    const exe_user_removed = try std.fs.path.join(allocator, &.{ dir, "exe-user-removed" });
+    defer allocator.free(exe_user_removed);
+    const exe_user_readded = try std.fs.path.join(allocator, &.{ dir, "exe-user-readded" });
+    defer allocator.free(exe_user_readded);
+    const exe_cleared = try std.fs.path.join(allocator, &.{ dir, "exe-cleared" });
+    defer allocator.free(exe_cleared);
+
+    try expectGhcCompatBuildOutput(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-package-db",
+        db1,
+        "-package-db",
+        db2,
+        "-O0",
+        main_path,
+        "-o",
+        exe_second,
+    }, exe_second, "second-db\n");
+
+    try expectGhcCompatBuildOutput(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-package-db",
+        db2,
+        "-package-db",
+        db1,
+        "-O0",
+        main_path,
+        "-o",
+        exe_first,
+    }, exe_first, "first-db\n");
+
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-package-db",
+        db1,
+        "-user-package-db",
+        "-O0",
+        main_path,
+        "-o",
+        exe_user_shadow,
+    }, &user_env, exe_user_shadow, "user-db\n");
+
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-package-db",
+        db1,
+        "-user-package-db",
+        "-no-user-package-db",
+        "-O0",
+        main_path,
+        "-o",
+        exe_user_removed,
+    }, &user_env, exe_user_removed, "first-db\n");
+
+    try expectGhcCompatBuildOutputWithEnv(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-package-db",
+        db1,
+        "-user-package-db",
+        "-no-user-package-db",
+        "-user-package-db",
+        "-O0",
+        main_path,
+        "-o",
+        exe_user_readded,
+    }, &user_env, exe_user_readded, "user-db\n");
+
+    const cleared = try runRhc(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-package-db",
+        db1,
+        "-clear-package-db",
+        "-global-package-db",
+        "-O0",
+        main_path,
+        "-o",
+        exe_cleared,
+    });
+    defer cleared.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, cleared.term);
+    try expectContains(cleared.stderr, "Lib");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-cleared", .{}));
+}
+
+test "cli e2e: ghc compat -user-package-db fails when HOME is unset" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"ok\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const exe_path = try std.fs.path.join(allocator, &.{ dir, "exe-home-unset" });
+    defer allocator.free(exe_path);
+
+    var env = try testing.environ.createMap(allocator);
+    defer env.deinit();
+    _ = env.swapRemove("HOME");
+
+    const result = try runRhcWithEnv(allocator, &.{
+        "--make",
+        "-package-env=-",
+        "-clear-package-db",
+        "-user-package-db",
+        "-package-db",
+        dir,
+        "-O0",
+        main_path,
+        "-o",
+        exe_path,
+    }, &env);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try testing.expectEqual(@as(usize, 0), result.stdout.len);
+    try testing.expectEqualStrings(
+        "rhc: cannot resolve user package database: HOME is not set\n",
+        result.stderr,
+    );
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "exe-home-unset", .{}));
 }
 
 test "cli e2e: ghc compat -c emits artifacts without linking" {

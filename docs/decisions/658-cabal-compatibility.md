@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17
 **Status:** Proposed
-**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #658 (Phase 4 epic)
+**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #1040 (package-DB stack flags), #658 (Phase 4 epic)
 **Depends on:** #1029 (GHC-compatible `rhc` CLI query and driver flags)
 
 ---
@@ -46,10 +46,11 @@ and provides an executable probe harness that validates the contract.
 
 ### Planning note on tracking
 
-`ROADMAP.md` tracks #1029 and #1030 under Phase 4 (#658). The follow-up
-issues referenced below (#1032 and #1038–#1041) are tracked on GitHub; adding
-their ROADMAP rows is deferred to the project-planning workflow. This decision
-does not edit `DESIGN.md` or `ROADMAP.md`.
+`ROADMAP.md` tracks #1029, #1030 and #1040 under Phase 4 (#658). The
+remaining follow-up issues referenced below (#1032 and #1038, #1039, #1041)
+are tracked on GitHub; adding their ROADMAP rows is deferred to the
+project-planning workflow. This decision does not edit `DESIGN.md` or
+`ROADMAP.md`.
 
 ---
 
@@ -87,8 +88,8 @@ does not edit `DESIGN.md` or `ROADMAP.md`.
    `rhcPkgProgram` is keyed `rhc-pkg` in `ProgramDb` but resolves to the
    configured `rhc` executable with a default `pkg` argument. GHC-compatible
    `rhc pkg dump`/`init`/`update` operations are follow-up work (#1038), and
-   package-database stack flags are #1040; the current JSON store is not
-   parseable by Cabal's `HcPkg` reader.
+   package-database stack flags are implemented in #1040; the current JSON
+   store is not parseable by Cabal's `HcPkg` reader.
 5. **`-c` is compile-only, not C-object compilation**: map it to per-module
    artifact emission without linking (the same semantics as
    `rhc build --no-link`). `rhc` is not a C compiler driver. Full Cabal library
@@ -352,8 +353,11 @@ exit nonzero — **never silently ignore a codegen-changing flag**.
 | `-c` | Compile-only, no link: emit per-module artifacts (equivalent to `rhc build --no-link`); see [`-c` semantics](#-c-semantics). |
 | `-o <path>` | Output executable path in `--make` mode. |
 | `-O`, `-O0`, `-O1`, `-O2` | Optimisation level for the build (default in `rhc build` otherwise). |
-| `-package-db <path>` (repeatable) | Package database search path, mapped onto `rhc build --package-db`. |
-| `-no-user-package-db` | Accepted; RHC has no implicit user package DB to add, so this is a no-op. Enforcement of package visibility is tracked in #1032. |
+| `-package-db <path>` (repeatable) | Pushes a specific package database onto the ordered stack; entries are searched highest-precedence (last stack entry) first. |
+| `-clear-package-db` | Empties the ordered package-database stack. Controls artifact lookup only; source-prepended boot modules remain (#1032). |
+| `-global-package-db` | Pushes `GlobalPackageDB` (the boot-store root reported by `--print-global-package-db`) onto the stack. |
+| `-user-package-db` | Pushes `UserPackageDB` (the user store root `~/.rhc/store/<arch>-<os>-<version>`) onto the stack; an unresolvable home directory diagnoses and fails. |
+| `-no-user-package-db` | Removes `UserPackageDB` entries present in the stack at that point; a later `-user-package-db` may re-add one. RHC's default stack is `[GlobalPackageDB]`, with no implicit user DB. |
 | `-hide-all-packages` | Accepted; build starts with no exposed packages. Visibility enforcement is tracked in #1032. |
 | `-package <name>` / `-package-id <unit-id>` | Accepted and resolved against configured package DBs; missing packages must diagnose. Visibility enforcement is tracked in #1032; resolving real boot packages depends on #653/#654/#655, so the simple-executable smoke omits these flags. |
 | `-this-unit-id <id>` | Accepted; identifies the unit being built (used by Cabal's simple-executable command). Unit-id enforcement is tracked in #1032. |
@@ -371,23 +375,37 @@ exit nonzero — **never silently ignore a codegen-changing flag**.
 | `@response-file` | Expand arguments from the response file before flag parsing (#1029 deliverable). |
 | Unsupported codegen-changing flags (e.g. `-dynamic`, `-prof`, `-fllvm`, `-fPIC`, `-jsem`) | Reject with a clear diagnostic naming the flag; never silently ignore. |
 
-### Package-database flag gap
+### Package-database stack (#1040)
 
-Cabal's package DB stack renderer can emit `-clear-package-db`,
-`-global-package-db` and `-user-package-db` in addition to `-package-db`.
-#1029's agreed flag list covers `-package-db` and `-no-user-package-db` but not
-the other three. Until that gap is closed, either:
+Cabal's package-DB stack renderer can emit `-clear-package-db`,
+`-global-package-db` and `-user-package-db` in addition to `-package-db` and
+`-no-user-package-db`. GHC applies these sequentially (`getUnitDbRefs`):
+clearing empties the stack, add-flags push entries, and `-no-user-package-db`
+removes user entries present at that point. `rhc` implements the same model
+in `DriverOptions.package_db_stack` (`PackageDb = global | user | specific`):
 
-1. `rhc` accepts `-clear-package-db`, `-global-package-db` and
-   `-user-package-db` and maps them onto the boot store / empty user DB stack
-   (recommended, so the CLI is self-sufficient); or
-2. the patched Cabal `RHC` renderer normalises the stack so it only emits
-   `-package-db` and `-no-user-package-db`.
-
-Option 1 is preferred for upstreamability and is tracked as follow-up #1040.
-The simple-executable smoke command avoids these flags for the same reason;
-real Cabal library/package builds that need a non-default stack will require
-#1040 or Cabal-side normalisation.
+- The parsed default stack is `[GlobalPackageDB]`; RHC has no implicit user
+  DB.
+- Flags are applied left to right and preserve duplicates; the last entry has
+  the highest precedence. Lookup searches the stack in reverse so later DBs
+  shadow earlier ones, matching `compile_env`'s first-match order.
+- Resolution maps `GlobalPackageDB` to the boot-store root reported by
+  `rhc --print-global-package-db`, `SpecificPackageDB path` to `path`, and
+  explicit `UserPackageDB` to the user store root
+  (`~/.rhc/store/<arch>-<os>-<version>`). A stack containing
+  `-user-package-db` whose home-derived path cannot be resolved produces a
+  structured stderr diagnostic and exit 1; a missing database directory is
+  simply a lookup miss.
+- `rhc build` keeps its existing order: explicit `--package-db` paths first,
+  then the baked default global DB. The GHC-compat driver resolves its stack
+  itself; `cmdBuild` no longer appends a hidden default, so
+  `-clear-package-db` is effective.
+- Limits: package-DB flags control artifact lookup only. `-clear-package-db`
+  cannot hide the source-prepended boot modules, and `-hide-all-packages` /
+  `-package` / `-package-id` / `-this-unit-id` enforcement plus
+  descriptor-based package resolution remain #1032. Environment-derived stacks
+  (`RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH`) and `-no-global-package-db` are not
+  emitted by Cabal's renderer and are a #1040 follow-up.
 
 ---
 
@@ -446,20 +464,21 @@ read a populated RHC store end-to-end.
 
 Cabal `PackageDB` stack entries map to RHC as follows:
 
-- `GlobalPackageDB` -> the boot store's `package.conf.d` directory, reported by
+- `GlobalPackageDB` -> the boot store root reported by
   `rhc --print-global-package-db` (baked-in path meaningful for the RHC store,
-  not a user-home guess).
-- `SpecificPackageDB path` -> explicit `rhc build --package-db <path>`
-  directory.
-- `UserPackageDB` -> no implicit user DB yet; `-no-user-package-db` suppresses
-  it. The patched `getInstalledPackages'` skips `UserPackageDB` and
-  `getInstalledPackagesMonitorFiles` returns no monitor file for it, so RHC
-  never invents GHC's `~/.ghc/...` user database. If a user DB is added later,
-  map it explicitly and never silently treat it as global.
+  not a user-home guess); the `package.conf.d` registry view is #1038.
+- `SpecificPackageDB path` -> explicit `rhc build --package-db <path>` or
+  driver `-package-db <path>` directory.
+- `UserPackageDB` -> explicit `-user-package-db` maps to the user store root
+  `~/.rhc/store/<arch>-<os>-<version>`; the default stack has no implicit user
+  DB, and `-no-user-package-db` removes user entries present at that point.
+  The `<store>/package.conf.d` registry view remains #1038; never silently
+  alias it to the global boot store. The patched `getInstalledPackages'` skips
+  `UserPackageDB` and `getInstalledPackagesMonitorFiles` returns no monitor
+  file for it, so RHC never invents GHC's `~/.ghc/...` user database.
 - `rhc --print-libdir` reports the baked-in Rusholme lib directory.
-- Package-database stack flags (`-clear-package-db`, `-global-package-db`,
-  `-user-package-db`) are tracked in #1040; the GHC-compatible package-tool
-  protocol is #1038.
+- Package-database stack flags are implemented in #1040; the GHC-compatible
+  package-tool protocol is #1038.
 
 ### Libraries vs executables
 
@@ -468,7 +487,7 @@ Cabal `PackageDB` stack entries map to RHC as follows:
 | Executable (`--make`) | Supported via #1029 mapping to `cmdBuild`; validated by the probe harness smoke test | — |
 | Query probes | All six validated by `tests/cabal_probe_test.zig` | — |
 | Library (`-c`, build/register) | Documented semantics only; `buildLib RHC` rejects with `BuildingNotSupportedWithCompiler` | #1041: RHC library build/registration arm matching Cabal's `.o`/`.hi` expectations or RHC artifact semantics |
-| Package DB read/write | Store path probes (`--print-global-package-db`) | #1038: GHC-compatible `rhc pkg dump`/`init`/`update` and flags; #1040: stack flags |
+| Package DB read/write | Store path probes (`--print-global-package-db`) and ordered stack flags (#1040) | #1038: GHC-compatible `rhc pkg dump`/`init`/`update` and flags |
 | Boot packages (`-package`/`-package-id`) | Flags parsed; resolution depends on #653/#654/#655 and enforcement on #1032 | Real boot package exposure, visibility and unit-id wiring |
 
 The design does **not** claim end-to-end `cabal build` works in the first
@@ -504,12 +523,13 @@ slice: it is executable-only and boot-store-backed.
   `rhc --make -package-env=- -hide-all-packages -this-unit-id
   rhc-cabal-probe-0.1.0 -O0 -outputdir <abs>/dist/build -odir <abs>/dist/build
   -hidir <abs>/dist/build -stubdir <abs>/dist/build -i -i<abs> -XHaskell2010
-  -fbuilding-cabal-package -no-user-package-db -Wmissing-home-modules -v0
-  <abs>/Main.hs -o <abs>/dist/build/rhc-cabal-probe`, then runs the binary and
+  -fbuilding-cabal-package -clear-package-db -global-package-db
+  -no-user-package-db -Wmissing-home-modules -v0 <abs>/Main.hs -o
+  <abs>/dist/build/rhc-cabal-probe`, then runs the binary and
   asserts stdout `rhc-cabal-probe\n`. It deliberately omits `-package`/
-  `-package-id` (boot packages not yet available; enforcement tracked in #1032)
-  and `-clear-package-db`/`-global-package-db`/`-user-package-db` (see the
-  flag gap above, tracked in #1040).
+  `-package-id` (boot packages not yet available; enforcement tracked in
+  #1032); `-clear-package-db` plus `-global-package-db` exercises the #1040
+  stack flags while retaining the boot package database.
 
 The skip gate is deliberately narrow: both integration tests run
 `rhc --numeric-version` first and return `error.SkipZigTest` only when exit is
@@ -583,9 +603,12 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    patches in `contrib/cabal/` are reviewable source artifacts, not compiled
    here; building Cabal exceeds the focused task budget and is documented in
    `contrib/cabal/README.md`.
-3. **Package-DB flag gap (#1040)**: accept `-clear-package-db`,
-   `-global-package-db` and `-user-package-db` in `rhc` or normalise the stack
-   in the Cabal RHC renderer.
+3. **Package-DB environment stack parity (follow-up from #1040)**:
+   `RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH` environment-derived stack entries and
+   `-no-global-package-db` are not emitted by Cabal's stack renderer, so the
+   ordered `-clear-package-db`/`-global-package-db`/`-user-package-db`/
+   `-package-db`/`-no-user-package-db` stack covers the driver contract;
+   environment parity remains a follow-up.
 4. **Boot package resolution and driver flag enforcement**: `-package`/
    `-package-id` resolution and real boot package exposure depend on
    #653/#654/#655 and visibility/unit-id enforcement on #1032; the smoke test
@@ -609,11 +632,11 @@ Known limitations of this design slice, each tracked by a GitHub issue:
 - Issue #1030 — Cabal compatibility slice: design doc, patch artifact, probe
   harness.
 - Issue #1029 — `rhc` GHC-compatible query flags and driver invocation.
+- Issue #1040 — GHC-compat driver package-database stack flags.
 - Issue #658 — Epic: Phase 4 Cabal compatibility.
 - Follow-ups: #1032 (visibility/unit-id enforcement), #1038 (`rhc pkg`
   GHC-compatible package DB protocol), #1039 (compile/validate patches and
-  `cabal-install` wiring), #1040 (package-DB stack flags), #1041 (library
-  builds and package registration).
+  `cabal-install` wiring), #1041 (library builds and package registration).
 - `docs/decisions/0008-rhc-internal-package-ecosystem.md` — Phase 4 north-star
   and package-tool naming (`rhc-pkg` vision vs implemented `rhc pkg`).
 - `docs/plans/2026-03-31-package-store-design.md` — JSON package store layout.
