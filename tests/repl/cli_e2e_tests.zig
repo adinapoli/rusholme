@@ -1071,6 +1071,10 @@ test "cli e2e: ghc compat query flags" {
     try expectContains(options.stdout, "-package-db\n");
     try expectContains(options.stdout, "-no-global-package-db\n");
     try expectContains(options.stdout, "-c\n");
+    try expectContains(options.stdout, "-I\n");
+    try expectContains(options.stdout, "-optP\n");
+    try testing.expect(std.mem.indexOf(u8, options.stdout, "-cpp") == null);
+    try testing.expect(std.mem.indexOf(u8, options.stdout, "-XCPP") == null);
     try expectContains(options.stdout, "-XHaskell2010\n");
     try expectContains(options.stdout, "-XNoImplicitPrelude\n");
     try expectContains(options.stdout, "-XOverloadedStrings\n");
@@ -1817,11 +1821,192 @@ test "cli e2e: ghc compat -c emits artifacts without linking" {
     try tmp.dir.writeFile(io, .{ .sub_path = "probe.c", .data = "int main(void) { return 0; }\n" });
     const c_path = try std.fs.path.join(allocator, &.{ dir, "probe.c" });
     defer allocator.free(c_path);
-    const c_result = try runRhc(allocator, &.{ "-c", c_path });
+    const foreign_out = try std.fs.path.join(allocator, &.{ dir, "foreign-out" });
+    defer allocator.free(foreign_out);
+    const c_result = try runRhc(allocator, &.{ "-c", "-outputdir", foreign_out, c_path });
     defer c_result.deinit(allocator);
     try testing.expectEqual(process.Child.Term{ .exited = 1 }, c_result.term);
-    try expectContains(c_result.stderr, "Haskell");
+    try expectContains(c_result.stderr, "C/C++ source input");
     try expectContains(c_result.stderr, "probe.c");
+    try expectContains(c_result.stderr, "only Haskell source files (.hs) are supported");
+    try expectContains(c_result.stderr, "rhc does not compile C/C++ code");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "foreign-out", .{}));
+}
+
+test "cli e2e: ghc compat rejects CPP activation" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"cpp-never\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+
+    const cpp_out = try std.fs.path.join(allocator, &.{ dir, "out-cpp" });
+    defer allocator.free(cpp_out);
+    const cpp = try runRhc(allocator, &.{ "--make", "-cpp", main_path, "-o", cpp_out });
+    defer cpp.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, cpp.term);
+    try testing.expectEqualStrings("", cpp.stdout);
+    try expectContains(cpp.stderr, "unsupported option '-cpp'");
+    try expectContains(cpp.stderr, "CPP preprocessing is not supported");
+    try expectContains(cpp.stderr, "rhc does not run a C preprocessor");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out-cpp", .{}));
+
+    const xcpp_out = try std.fs.path.join(allocator, &.{ dir, "out-xcpp" });
+    defer allocator.free(xcpp_out);
+    const xcpp = try runRhc(allocator, &.{ "--make", main_path, "-XCPP", "-o", xcpp_out });
+    defer xcpp.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, xcpp.term);
+    try testing.expectEqualStrings("", xcpp.stdout);
+    try expectContains(xcpp.stderr, "unsupported language extension '-XCPP'");
+    try expectContains(xcpp.stderr, "CPP preprocessing is not supported");
+    try expectContains(xcpp.stderr, "rhc does not run a C preprocessor");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out-xcpp", .{}));
+
+    const rsp_out = try std.fs.path.join(allocator, &.{ dir, "out-rsp" });
+    defer allocator.free(rsp_out);
+    var rsp_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer rsp_buf.deinit(allocator);
+    try rsp_buf.print(allocator, "--make\n{s}\n-o\n{s}\n-cpp\n", .{ main_path, rsp_out });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cpp.rsp", .data = rsp_buf.items });
+    const rsp_path = try std.fs.path.join(allocator, &.{ dir, "cpp.rsp" });
+    defer allocator.free(rsp_path);
+    const rsp_arg = try std.fmt.allocPrint(allocator, "@{s}", .{rsp_path});
+    defer allocator.free(rsp_arg);
+    const via_rsp = try runRhc(allocator, &.{rsp_arg});
+    defer via_rsp.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, via_rsp.term);
+    try testing.expectEqualStrings("", via_rsp.stdout);
+    try expectContains(via_rsp.stderr, "-cpp");
+    try expectContains(via_rsp.stderr, "CPP preprocessing is not supported");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out-rsp", .{}));
+}
+
+test "cli e2e: ghc compat rejects foreign inputs with kind-specific diagnostics" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    const cases = [_]struct {
+        name: []const u8,
+        content: ?[]const u8,
+        label: []const u8,
+        reason: []const u8,
+    }{
+        .{ .name = "probe.c", .content = "int main(void) { return 0; }\n", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "probe.cpp", .content = "int main() { return 0; }\n", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "probe.o", .content = null, .label = "object file", .reason = "rhc does not link object files" },
+        .{ .name = "probe.s", .content = ".globl main\n", .label = "assembly source", .reason = "rhc does not assemble" },
+        .{ .name = "probe.S", .content = ".globl main\n", .label = "assembly source", .reason = "rhc does not assemble" },
+        .{ .name = "libprobe.a", .content = null, .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "probe.cmm", .content = "", .label = "Cmm source", .reason = "rhc does not compile Cmm code" },
+    };
+    for (cases, 0..) |case, idx| {
+        if (case.content) |content| {
+            try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = content });
+        }
+        const input_path = try std.fs.path.join(allocator, &.{ dir, case.name });
+        defer allocator.free(input_path);
+        const out_name = try std.fmt.allocPrint(allocator, "out-{d}", .{idx});
+        defer allocator.free(out_name);
+        const out_path = try std.fs.path.join(allocator, &.{ dir, out_name });
+        defer allocator.free(out_path);
+
+        const result = try runRhc(allocator, &.{ "--make", input_path, "-o", out_path });
+        defer result.deinit(allocator);
+        try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+        try testing.expectEqualStrings("", result.stdout);
+        try expectContains(result.stderr, case.label);
+        try expectContains(result.stderr, input_path);
+        try expectContains(result.stderr, "only Haskell source files (.hs) are supported");
+        try expectContains(result.stderr, case.reason);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, out_name, .{}));
+    }
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"mixed-never\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const mixed_c = try std.fs.path.join(allocator, &.{ dir, "probe.c" });
+    defer allocator.free(mixed_c);
+    const mixed_out = try std.fs.path.join(allocator, &.{ dir, "mixed-out" });
+    defer allocator.free(mixed_out);
+    const mixed = try runRhc(allocator, &.{ "--make", main_path, mixed_c, "-o", mixed_out });
+    defer mixed.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, mixed.term);
+    try testing.expectEqualStrings("", mixed.stdout);
+    try expectContains(mixed.stderr, "C/C++ source input");
+    try expectContains(mixed.stderr, "probe.c");
+    try expectContains(mixed.stderr, "only Haskell source files (.hs) are supported");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mixed-out", .{}));
+}
+
+test "cli e2e: ghc compat accepts inert -I and -optP flags on plain Haskell build" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, "include");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "module Main where\n\nmain :: IO ()\nmain = putStrLn \"inert-flags-ok\"\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghc-options", .data = "-DIGNORED=1\n" });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const include_dir = try std.fs.path.join(allocator, &.{ dir, "include" });
+    defer allocator.free(include_dir);
+    const ghc_options = try std.fs.path.join(allocator, &.{ dir, "ghc-options" });
+    defer allocator.free(ghc_options);
+    const bin_path = try std.fs.path.join(allocator, &.{ dir, "inert-flags-bin" });
+    defer allocator.free(bin_path);
+    const attached_include = try std.fmt.allocPrint(allocator, "-I{s}", .{include_dir});
+    defer allocator.free(attached_include);
+    const attached_opt_p = try std.fmt.allocPrint(allocator, "-optP{s}", .{ghc_options});
+    defer allocator.free(attached_opt_p);
+
+    const build = try runRhc(allocator, &.{
+        "-package-env=-",
+        "--make",
+        "-I",
+        include_dir,
+        attached_include,
+        "-optP",
+        "-include",
+        attached_opt_p,
+        main_path,
+        "-o",
+        bin_path,
+    });
+    defer build.deinit(allocator);
+    if (build.term.exited != 0) {
+        std.debug.print("rhc inert-flag build failed ({any})\nstdout: {s}\nstderr: {s}\n", .{ build.term, build.stdout, build.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, build.term);
+
+    const run = try runProgram(allocator, bin_path);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("inert-flags-ok\n", run.stdout);
 }
 
 test "cli e2e: ghc compat rejects unsupported codegen flags" {
