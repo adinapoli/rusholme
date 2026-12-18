@@ -41,6 +41,16 @@
 //!   semantics); every `ast.LanguageExtension` advertised by
 //!   `--supported-languages` is accepted as `-X<Name>`. CLI extensions are
 //!   unioned into every source module parsed for the invocation.
+//!   CPP activation is rejected explicitly: `-cpp` and `-XCPP` fail because
+//!   rhc does not run a C preprocessor, and source-level `LANGUAGE CPP`
+//!   pragmas are rejected by the parser (#1036 slice B). Cabal emits
+//!   `-I<dir>`/`-optP<arg>` unconditionally even for Haskell-only builds, so
+//!   both joined and separate forms are accepted as validated inert
+//!   compatibility flags without being stored or forwarded (GHC ignores them
+//!   when CPP is disabled). Foreign inputs (C/C++/Objective-C, assembly,
+//!   objects, archives/shared libraries and Cmm) are rejected before
+//!   path-existence checks with kind-specific diagnostics naming the input;
+//!   only `.hs` Haskell sources are supported.
 //!
 //! Deliberately deferred (parsed and recorded, not yet enforced):
 //! - package-DB stack flags control package-database artifact lookup and feed
@@ -56,9 +66,9 @@
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1035
 //! - eager validation and diagnostics for explicit `-package-db` paths (#1059),
 //!   tracked in: https://github.com/adinapoli/rusholme/issues/1059
-//! - CPP (`-I`, `-optP`) and C/asm/object inputs,
-//!   tracked in: https://github.com/adinapoli/rusholme/issues/1036
 //!
+//! Real CPP preprocessing and C/asm/object/Cmm compilation remain out of
+//! scope (tracked in: https://github.com/adinapoli/rusholme/issues/1036).
 //! Allocations returned by this module use the caller's allocator, which is
 //! expected to be an arena owned by the CLI invocation (or a test arena).
 
@@ -664,8 +674,6 @@ pub const DriverOptions = struct {
     hie_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
     stub_dir: ?[]const u8 = null, // tracked in: https://github.com/adinapoli/rusholme/issues/1034
     import_paths: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1033
-    include_dirs: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
-    opt_p: []const []const u8 = &.{}, // tracked in: https://github.com/adinapoli/rusholme/issues/1036
     haskell2010: bool = false,
     /// CLI `-X<Name>` extensions collected across the invocation.
     /// `-XHaskell2010` selects the language edition without clearing
@@ -697,8 +705,6 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
     var env_package_db_source: ?[]const u8 = seeded.env_var;
     var packages: std.ArrayListUnmanaged([]const u8) = .empty;
     var package_ids: std.ArrayListUnmanaged([]const u8) = .empty;
-    var include_dirs: std.ArrayListUnmanaged([]const u8) = .empty;
-    var opt_p: std.ArrayListUnmanaged([]const u8) = .empty;
     var warning_flags: std.ArrayListUnmanaged([]const u8) = .empty;
     var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
 
@@ -812,6 +818,9 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
             opts.no_link = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "-cpp")) {
+            return failDriver(allocator, "rhc: unsupported option '-cpp': CPP preprocessing is not supported (rhc does not run a C preprocessor)", .{});
+        }
         if (std.mem.eql(u8, arg, "-XHaskell2010")) {
             // Selecting a language edition does not clear explicitly requested
             // `-X` extensions in GHC, regardless of flag order.
@@ -827,29 +836,19 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
             try import_paths.append(allocator, arg[2..]);
             continue;
         }
-        if (std.mem.eql(u8, arg, "-I")) {
-            i += 1;
-            if (i >= args.len) return failDriver(allocator, "rhc: -I requires an argument", .{});
-            if (args[i].len == 0) return failDriver(allocator, "rhc: -I requires a non-empty argument", .{});
-            try include_dirs.append(allocator, args[i]);
-            continue;
+        // Cabal's GHC renderer emits `-I<dir>` and `-optP<arg>` unconditionally
+        // even for Haskell-only packages. GHC ignores them when CPP is
+        // disabled; rhc has no C preprocessor, so accept both joined and
+        // separate forms as validated inert flags without storing/forwarding.
+        switch (try consumeInertPrefixOption(allocator, args, &i, arg, "-I")) {
+            .not_matched => {},
+            .matched => continue,
+            .@"error" => |msg| return .{ .@"error" = msg },
         }
-        if (std.mem.startsWith(u8, arg, "-I")) {
-            const value = arg[2..];
-            if (value.len == 0) return failDriver(allocator, "rhc: -I requires a non-empty argument", .{});
-            try include_dirs.append(allocator, value);
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-optP")) {
-            i += 1;
-            if (i >= args.len) return failDriver(allocator, "rhc: -optP requires an argument", .{});
-            if (args[i].len == 0) return failDriver(allocator, "rhc: -optP requires a non-empty argument", .{});
-            try opt_p.append(allocator, args[i]);
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "-optP")) {
-            try opt_p.append(allocator, arg["-optP".len..]);
-            continue;
+        switch (try consumeInertPrefixOption(allocator, args, &i, arg, "-optP")) {
+            .not_matched => {},
+            .matched => continue,
+            .@"error" => |msg| return .{ .@"error" = msg },
         }
 
         var matched_simple = false;
@@ -903,6 +902,9 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
 
         if (std.mem.startsWith(u8, arg, "-X")) {
             const ext_name = arg[2..];
+            if (std.mem.eql(u8, ext_name, "CPP")) {
+                return failDriver(allocator, "rhc: unsupported language extension '{s}': CPP preprocessing is not supported (rhc does not run a C preprocessor)", .{arg});
+            }
             if (std.meta.stringToEnum(ast.LanguageExtension, ext_name)) |ext| {
                 opts.language_extensions.insert(ext);
                 continue;
@@ -963,8 +965,6 @@ pub fn parseDriverArgs(allocator: Allocator, args: []const []const u8, env: Driv
     opts.packages = try packages.toOwnedSlice(allocator);
     opts.package_ids = try package_ids.toOwnedSlice(allocator);
     opts.import_paths = try import_paths.toOwnedSlice(allocator);
-    opts.include_dirs = try include_dirs.toOwnedSlice(allocator);
-    opts.opt_p = try opt_p.toOwnedSlice(allocator);
     opts.warning_flags = try warning_flags.toOwnedSlice(allocator);
     opts.inputs = try inputs.toOwnedSlice(allocator);
     return .{ .ok = opts };
@@ -1017,6 +1017,27 @@ fn consumeStringOption(
             return .matched;
         },
     }
+}
+
+/// Consume a validated-but-inert flag that accepts a value either joined to
+/// the flag (`-I<dir>`) or as the following argument (`-I <dir>`).
+fn consumeInertPrefixOption(
+    allocator: Allocator,
+    args: []const []const u8,
+    i: *usize,
+    arg: []const u8,
+    flag: []const u8,
+) error{OutOfMemory}!StringOptionOutcome {
+    if (!std.mem.startsWith(u8, arg, flag)) return .not_matched;
+    if (arg.len > flag.len) return .matched;
+    if (i.* + 1 >= args.len) {
+        return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: {s} requires an argument", .{flag}) };
+    }
+    i.* += 1;
+    if (args[i.*].len == 0) {
+        return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: {s} requires a non-empty argument", .{flag}) };
+    }
+    return .matched;
 }
 
 // ── Package-database resolution ─────────────────────────────────────────────
@@ -1101,8 +1122,12 @@ pub const ResolveResult = union(enum) {
 pub fn resolveInputs(allocator: Allocator, io: Io, opts: *const DriverOptions) error{OutOfMemory}!ResolveResult {
     var resolved: std.ArrayListUnmanaged([]const u8) = .empty;
     for (opts.inputs) |raw| {
-        if (isNonHaskellSource(raw)) {
-            return .{ .@"error" = try std.fmt.allocPrint(allocator, "rhc: unsupported source input '{s}': only Haskell source files (.hs) are supported", .{raw}) };
+        if (foreignInputKind(raw)) |kind| {
+            return .{ .@"error" = try std.fmt.allocPrint(
+                allocator,
+                "rhc: unsupported {s} input '{s}': only Haskell source files (.hs) are supported ({s})",
+                .{ kind.label(), raw, kind.reason() },
+            ) };
         }
         if (isExplicitFilePath(raw)) {
             if (!pathExists(io, raw)) {
@@ -1133,12 +1158,68 @@ pub fn resolveInputs(allocator: Allocator, io: Io, opts: *const DriverOptions) e
     return .{ .ok = try resolved.toOwnedSlice(allocator) };
 }
 
-fn isNonHaskellSource(path: []const u8) bool {
-    const bad_exts = [_][]const u8{ ".c", ".cc", ".cpp", ".cxx", ".s", ".S", ".o", ".a", ".so" };
-    for (bad_exts) |ext| {
-        if (std.mem.endsWith(u8, path, ext)) return true;
+const ForeignInputKind = enum {
+    c_cpp,
+    assembly,
+    object,
+    archive_or_shared_library,
+    cmm,
+
+    fn label(self: ForeignInputKind) []const u8 {
+        return switch (self) {
+            .c_cpp => "C/C++ source",
+            .assembly => "assembly source",
+            .object => "object file",
+            .archive_or_shared_library => "archive/shared library",
+            .cmm => "Cmm source",
+        };
     }
-    return false;
+
+    fn reason(self: ForeignInputKind) []const u8 {
+        return switch (self) {
+            .c_cpp => "rhc does not compile C/C++ code",
+            .assembly => "rhc does not assemble",
+            .object => "rhc does not link object files",
+            .archive_or_shared_library => "rhc does not link archives or shared libraries",
+            .cmm => "rhc does not compile Cmm code",
+        };
+    }
+};
+
+/// Classify foreign source/toolchain inputs by their precise suffix before
+/// path-existence checks, so C/C++/asm/object/archive/Cmm inputs fail with a
+/// kind-specific diagnostic rather than a generic missing-file error.
+fn foreignInputKind(path: []const u8) ?ForeignInputKind {
+    const Suffix = struct {
+        suffix: []const u8,
+        kind: ForeignInputKind,
+    };
+    const suffixes = [_]Suffix{
+        .{ .suffix = ".c", .kind = .c_cpp },
+        .{ .suffix = ".cc", .kind = .c_cpp },
+        .{ .suffix = ".cp", .kind = .c_cpp },
+        .{ .suffix = ".cpp", .kind = .c_cpp },
+        .{ .suffix = ".cxx", .kind = .c_cpp },
+        .{ .suffix = ".c++", .kind = .c_cpp },
+        .{ .suffix = ".C", .kind = .c_cpp },
+        .{ .suffix = ".m", .kind = .c_cpp },
+        .{ .suffix = ".mm", .kind = .c_cpp },
+        .{ .suffix = ".s", .kind = .assembly },
+        .{ .suffix = ".S", .kind = .assembly },
+        .{ .suffix = ".asm", .kind = .assembly },
+        .{ .suffix = ".o", .kind = .object },
+        .{ .suffix = ".obj", .kind = .object },
+        .{ .suffix = ".a", .kind = .archive_or_shared_library },
+        .{ .suffix = ".so", .kind = .archive_or_shared_library },
+        .{ .suffix = ".dylib", .kind = .archive_or_shared_library },
+        .{ .suffix = ".dll", .kind = .archive_or_shared_library },
+        .{ .suffix = ".lib", .kind = .archive_or_shared_library },
+        .{ .suffix = ".cmm", .kind = .cmm },
+    };
+    for (suffixes) |entry| {
+        if (std.mem.endsWith(u8, path, entry.suffix)) return entry.kind;
+    }
+    return null;
 }
 
 fn isExplicitFilePath(raw: []const u8) bool {
@@ -1440,8 +1521,6 @@ test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
     try testing.expectEqualStrings("dist/hie", opts.hie_dir.?);
     try testing.expectEqualStrings("dist/stub", opts.stub_dir.?);
     try expectStringsEqual(&.{ "app", "." }, opts.import_paths);
-    try expectStringsEqual(&.{"dist/include"}, opts.include_dirs);
-    try expectStringsEqual(&.{ "-include", "dist/ghc-options" }, opts.opt_p);
     try testing.expectEqualStrings("main-1.0", opts.this_unit_id.?);
     try testing.expect(opts.hide_all_packages);
     try expectStringsEqual(&.{"-Wmissing-home-modules"}, opts.warning_flags);
@@ -1459,6 +1538,89 @@ test "ghc_compat: parseDriverArgs accepts Cabal --make invocation" {
     try testing.expectEqual(Jobs{ .n = 4 }, opts.jobs.?);
     try testing.expect(opts.warnings_suppressed);
     try expectStringsEqual(&.{ "app/Main.hs", "Helper" }, opts.inputs);
+}
+
+test "ghc_compat: parseDriverArgs rejects CPP activation explicitly" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const flags = [_][]const u8{ "-cpp", "-XCPP" };
+    for (flags) |flag| {
+        try expectParseError(alloc, &.{ flag, "Main.hs" }, &.{
+            flag,
+            "CPP preprocessing is not supported",
+            "rhc does not run a C preprocessor",
+        });
+        try expectParseError(alloc, &.{ "Main.hs", flag }, &.{
+            flag,
+            "CPP preprocessing is not supported",
+            "rhc does not run a C preprocessor",
+        });
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    const rsp_cases = [_]struct { name: []const u8, data: []const u8, flag: []const u8 }{
+        .{ .name = "cpp.rsp", .data = "--make\nMain.hs\n-cpp\n", .flag = "-cpp" },
+        .{ .name = "xcpp.rsp", .data = "-XCPP\n--make\nMain.hs\n", .flag = "-XCPP" },
+    };
+    for (rsp_cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = case.data });
+        const rsp_arg = try std.fmt.allocPrint(alloc, "@{s}/{s}", .{ dir, case.name });
+        const expanded = try expandResponseFiles(alloc, io, &.{rsp_arg});
+        const expanded_args = switch (expanded) {
+            .ok => |args| args,
+            .@"error" => |msg| {
+                std.debug.print("unexpected response-file expansion error: {s}\n", .{msg});
+                return error.TestUnexpectedResult;
+            },
+        };
+        switch (try parseDriverArgs(alloc, expanded_args, .{})) {
+            .ok => {
+                std.debug.print("expected CPP response-file parse error for {s}\n", .{case.name});
+                return error.TestUnexpectedResult;
+            },
+            .@"error" => |msg| {
+                try testing.expect(std.mem.indexOf(u8, msg, case.flag) != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "CPP preprocessing is not supported") != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "rhc does not run a C preprocessor") != null);
+            },
+        }
+    }
+}
+
+test "ghc_compat: parseDriverArgs accepts -I and -optP as inert compatibility flags" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    // DriverOptions must not retain preprocessor/include state: Cabal emits
+    // these flags unconditionally even when CPP is disabled.
+    try testing.expect(!@hasField(DriverOptions, "include_dirs"));
+    try testing.expect(!@hasField(DriverOptions, "opt_p"));
+
+    const opts = try expectParseOk(alloc, &.{
+        "-I",
+        "dist/include",
+        "-Iattached/include",
+        "-optP",
+        "-include",
+        "-optPattached/ghc-options",
+        "Main.hs",
+    });
+    try expectStringsEqual(&.{"Main.hs"}, opts.inputs);
+    try expectStringsEqual(&.{"."}, opts.import_paths);
+    try testing.expect(opts.output == null);
+    try testing.expectEqual(@as(usize, 0), opts.language_extensions.count());
+
+    try expectParseError(alloc, &.{ "Main.hs", "-I" }, &.{"-I requires an argument"});
+    try expectParseError(alloc, &.{ "Main.hs", "-I", "" }, &.{"-I requires a non-empty argument"});
+    try expectParseError(alloc, &.{ "Main.hs", "-optP" }, &.{"-optP requires an argument"});
+    try expectParseError(alloc, &.{ "Main.hs", "-optP", "" }, &.{"-optP requires a non-empty argument"});
 }
 
 test "ghc_compat: parseDriverArgs handles -c, -o and optimisation levels" {
@@ -2098,7 +2260,7 @@ test "ghc_compat: resolveInputs resolves files and modules over import path" {
     }
 }
 
-test "ghc_compat: resolveInputs rejects missing modules, missing files and C inputs" {
+test "ghc_compat: resolveInputs rejects missing modules and missing files" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -2120,15 +2282,94 @@ test "ghc_compat: resolveInputs rejects missing modules, missing files and C inp
         .import_paths = &.{dir},
     };
     try expectResolveError(alloc, io, &missing_file, &.{ "file not found", "missing.hs" });
+}
 
-    const bad_inputs = [_][]const u8{ "foo.c", "foo.cxx", "foo.s", "foo.S" };
-    for (bad_inputs) |name| {
+test "ghc_compat: resolveInputs rejects foreign inputs with kind-specific diagnostics" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testTmpDirPath(alloc, &tmp);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Main.hs", .data = "module Main where\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.c", .data = "int main(void) { return 0; }\n" });
+    const main_path = try std.fs.path.join(alloc, &.{ dir, "Main.hs" });
+
+    const cases = [_]struct { name: []const u8, label: []const u8, reason: []const u8 }{
+        .{ .name = "foo.c", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.cc", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.cp", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.cpp", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.cxx", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.c++", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.C", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.m", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.mm", .label = "C/C++ source", .reason = "rhc does not compile C/C++ code" },
+        .{ .name = "foo.s", .label = "assembly source", .reason = "rhc does not assemble" },
+        .{ .name = "foo.S", .label = "assembly source", .reason = "rhc does not assemble" },
+        .{ .name = "foo.asm", .label = "assembly source", .reason = "rhc does not assemble" },
+        .{ .name = "foo.o", .label = "object file", .reason = "rhc does not link object files" },
+        .{ .name = "foo.obj", .label = "object file", .reason = "rhc does not link object files" },
+        .{ .name = "libfoo.a", .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "libfoo.so", .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "libfoo.dylib", .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "foo.dll", .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "foo.lib", .label = "archive/shared library", .reason = "rhc does not link archives or shared libraries" },
+        .{ .name = "foo.cmm", .label = "Cmm source", .reason = "rhc does not compile Cmm code" },
+    };
+    for (cases) |case| {
         const opts = DriverOptions{
-            .inputs = &.{name},
+            .inputs = &.{case.name},
             .import_paths = &.{dir},
         };
-        try expectResolveError(alloc, io, &opts, &.{ "Haskell", name });
+        const expected = try std.fmt.allocPrint(alloc, "unsupported {s} input '{s}'", .{ case.label, case.name });
+        try expectResolveError(alloc, io, &opts, &.{
+            expected,
+            "only Haskell source files (.hs) are supported",
+            case.reason,
+        });
     }
+
+    const existing_c = try std.fs.path.join(alloc, &.{ dir, "existing.c" });
+    const existing_opts = DriverOptions{ .inputs = &.{existing_c} };
+    try expectResolveError(alloc, io, &existing_opts, &.{
+        existing_c,
+        "C/C++ source input",
+        "only Haskell source files (.hs) are supported",
+        "rhc does not compile C/C++ code",
+    });
+
+    const missing_foreign = try std.fs.path.join(alloc, &.{ dir, "missing.o" });
+    const missing_foreign_opts = DriverOptions{ .inputs = &.{missing_foreign} };
+    try expectResolveError(alloc, io, &missing_foreign_opts, &.{
+        missing_foreign,
+        "object file input",
+        "only Haskell source files (.hs) are supported",
+        "rhc does not link object files",
+    });
+
+    const mixed_hs_first = DriverOptions{
+        .inputs = &.{ main_path, "foo.c" },
+        .import_paths = &.{dir},
+    };
+    try expectResolveError(alloc, io, &mixed_hs_first, &.{
+        "foo.c",
+        "C/C++ source input",
+        "only Haskell source files (.hs) are supported",
+    });
+
+    const mixed_foreign_first = DriverOptions{
+        .inputs = &.{ "foo.c", main_path },
+        .import_paths = &.{dir},
+    };
+    try expectResolveError(alloc, io, &mixed_foreign_first, &.{
+        "foo.c",
+        "C/C++ source input",
+        "only Haskell source files (.hs) are supported",
+    });
 }
 
 test "ghc_compat: handleQuery --numeric-version and --print-*" {
@@ -2332,6 +2573,10 @@ test "ghc_compat: handleQuery --show-options and -package-env=- tolerance" {
     try testing.expect(std.mem.indexOf(u8, output, "-no-user-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-no-global-package-db\n") != null);
     try testing.expect(std.mem.indexOf(u8, output, "-c\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-I\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-optP\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "-cpp") == null);
+    try testing.expect(std.mem.indexOf(u8, output, "-XCPP") == null);
     const supported = try formatSupportedLanguages(alloc);
     var supported_lines = std.mem.splitScalar(u8, supported, '\n');
     while (supported_lines.next()) |name| {
