@@ -543,7 +543,12 @@ pub fn main(init: std.process.Init) !void {
         },
 
         .pkg => {
-            return rusholme.packages.pkg_cmd.cmdPkg(allocator, io, it.args[it.index..]);
+            return rusholme.packages.pkg_cmd.cmdPkgWithGlobalDb(
+                allocator,
+                io,
+                it.args[it.index..],
+                getDefaultPackageDb(),
+            );
         },
     }
 }

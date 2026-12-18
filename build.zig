@@ -1016,7 +1016,10 @@ pub fn build(b: *std.Build) void {
         .root_module = pkg_cmd_test_module,
         .filters = test_filters,
     });
+    // pkg-cmd tests drive the installed `rhc` binary as a subprocess.
+    pkg_cmd_tests.step.dependOn(b.getInstallStep());
     const run_pkg_cmd_tests = b.addRunArtifact(pkg_cmd_tests);
+    run_pkg_cmd_tests.has_side_effects = true;
 
     // Cabal compiler-probe harness (#1030) — drives the installed `rhc` with
     // Cabal's probe sequence and asserts each response shape. Pure fixture

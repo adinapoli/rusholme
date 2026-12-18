@@ -14,8 +14,15 @@
 //! - `cmdPkgUnregister` — remove a package from the registry
 //! - `cmdPkgCheck`      — verify every exposed module has a `.rhi` file
 //! - `cmdPkg`           — top-level dispatcher called from `main.zig`
+//! - `dump`/`init`/`update`/`register`/`recache` — GHC-compatible protocol (#1038)
 //!
-//! Issue: #651
+//! The GHC/Cabal protocol subset is documented in `ghc_pkg.zig`; its
+//! remaining limitations (multi-instance id mapping, locking, recache) are
+//! tracked in: https://github.com/adinapoli/rusholme/issues/1047 and
+//! remaining HcPkg commands / global DB layout in:
+//! https://github.com/adinapoli/rusholme/issues/1048
+//!
+//! Issue: #651 (package commands), #1038 (protocol commands)
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,6 +30,7 @@ const File = Io.File;
 const clap = @import("clap");
 const store = @import("store.zig");
 const descriptor = @import("descriptor.zig");
+const ghc_pkg = @import("ghc_pkg.zig");
 
 // ── Error types ───────────────────────────────────────────────────────────────
 
@@ -213,12 +221,54 @@ const PkgSubCommand = enum {
     install,
     unregister,
     check,
+    dump,
+    init,
+    update,
+    register,
+    recache,
 };
 
 /// Custom parser set that maps the `<command>` positional type to `PkgSubCommand`.
 const pkg_parsers = .{
     .command = clap.parsers.enumeration(PkgSubCommand),
 };
+
+/// Top-level dispatcher for `rhc pkg <subcommand>` without a configured
+/// global package database.  Use `cmdPkgWithGlobalDb` when `--global`
+/// should resolve to a baked boot store.
+pub fn cmdPkg(alloc: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    return cmdPkgWithGlobalDb(alloc, io, args, null);
+}
+
+fn runProtocolCommand(
+    alloc: std.mem.Allocator,
+    io: Io,
+    args: []const []const u8,
+    global_db: ?[]const u8,
+) !void {
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_fw: File.Writer = .init(.stdout(), io, &stdout_buf);
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_fw: File.Writer = .init(.stderr(), io, &stderr_buf);
+
+    const ctx = ghc_pkg.Context{ .global_db = global_db };
+    const code = ghc_pkg.run(
+        alloc,
+        io,
+        args,
+        ctx,
+        &stdout_fw.interface,
+        &stderr_fw.interface,
+    ) catch |err| {
+        const diag = ghc_pkg.errorDiagnostic("", "", err);
+        diag.write(&stderr_fw.interface) catch {};
+        stderr_fw.interface.flush() catch {};
+        std.process.exit(1);
+    };
+    try stdout_fw.interface.flush();
+    try stderr_fw.interface.flush();
+    if (code != 0) std.process.exit(code);
+}
 
 /// Top-level dispatcher for `rhc pkg <subcommand>`.
 ///
@@ -229,7 +279,21 @@ const pkg_parsers = .{
 /// signature is intentionally library-agnostic so callers (tests, language
 /// server actions, future scripting interfaces) don't have to construct a
 /// `clap.args.SliceIterator` artificially. See issue #695.
-pub fn cmdPkg(alloc: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+pub fn cmdPkgWithGlobalDb(
+    alloc: std.mem.Allocator,
+    io: Io,
+    args: []const []const u8,
+    global_db: ?[]const u8,
+) !void {
+    // GHC/Cabal-compatible protocol commands operate on explicit/global/user
+    // package databases and must not touch the default JSON store (~/.rhc).
+    // ghc-pkg accepts global flags before the subcommand as well as after it.
+    if (ghc_pkg.findCommandIndex(args)) |cmd_index| {
+        if (ghc_pkg.isProtocolCommand(args[cmd_index])) {
+            return runProtocolCommand(alloc, io, args, global_db);
+        }
+    }
+
     var it = clap.args.SliceIterator{ .args = args };
 
     const pkg_params = comptime clap.parseParamsComptime(
@@ -419,6 +483,9 @@ pub fn cmdPkg(alloc: std.mem.Allocator, io: Io, args: []const []const u8) !void 
                 }
             };
         },
+
+        // Handled above before the default store is opened.
+        .dump, .init, .update, .register, .recache => unreachable,
     }
 }
 

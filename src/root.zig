@@ -98,6 +98,7 @@ pub const packages = struct {
     pub const descriptor = @import("packages/descriptor.zig");
     pub const store = @import("packages/store.zig");
     pub const pkg_cmd = @import("packages/pkg_cmd.zig");
+    pub const ghc_pkg = @import("packages/ghc_pkg.zig");
 };
 
 // Backend
