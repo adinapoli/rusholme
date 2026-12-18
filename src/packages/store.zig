@@ -354,7 +354,7 @@ fn computePkgPath(store: *const Store, name: []const u8, version: []const u8) st
 }
 
 /// Parse a .conf file and return an Entry.
-fn parseConfFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Error!Entry {
+pub fn parseConfFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Error!Entry {
     const content = try std.Io.Dir.readFileAlloc(.cwd(), io, path, alloc, .limited(1024 * 64));
     defer alloc.free(content);
 
