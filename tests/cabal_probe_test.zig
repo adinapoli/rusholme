@@ -793,6 +793,8 @@ test "cabal probe: --make simple executable smoke" {
         "--make",
         "-package-env=-",
         "-hide-all-packages",
+        "-package",
+        "base",
         "-this-unit-id",
         "rhc-cabal-probe-0.1.0",
         "-O0",

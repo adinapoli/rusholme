@@ -52,6 +52,10 @@ pub const DiagnosticCode = enum {
     internal_error,
     out_of_memory,
     runtime_error,
+    package_not_found,
+    package_hidden,
+    invalid_unit_id,
+    unit_id_collision,
     non_exhaustive_patterns,
     redundant_pattern,
 
@@ -76,6 +80,10 @@ pub const DiagnosticCode = enum {
             .internal_error => "E015",
             .out_of_memory => "E016",
             .runtime_error => "E017",
+            .package_not_found => "E018",
+            .package_hidden => "E019",
+            .invalid_unit_id => "E020",
+            .unit_id_collision => "E021",
             .non_exhaustive_patterns => "W001",
             .redundant_pattern => "W002",
         };
@@ -238,6 +246,13 @@ test "DiagnosticCode.code returns stable string codes" {
     try std.testing.expectEqualStrings("E015", DiagnosticCode.internal_error.code());
     try std.testing.expectEqualStrings("E016", DiagnosticCode.out_of_memory.code());
     try std.testing.expectEqualStrings("E017", DiagnosticCode.runtime_error.code());
+}
+
+test "diagnostic: package selection codes are stable" {
+    try std.testing.expectEqualStrings("E018", DiagnosticCode.package_not_found.code());
+    try std.testing.expectEqualStrings("E019", DiagnosticCode.package_hidden.code());
+    try std.testing.expectEqualStrings("E020", DiagnosticCode.invalid_unit_id.code());
+    try std.testing.expectEqualStrings("E021", DiagnosticCode.unit_id_collision.code());
 }
 
 test "DiagnosticCode.format renders code string" {

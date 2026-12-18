@@ -99,6 +99,7 @@ pub const packages = struct {
     pub const store = @import("packages/store.zig");
     pub const pkg_cmd = @import("packages/pkg_cmd.zig");
     pub const ghc_pkg = @import("packages/ghc_pkg.zig");
+    pub const package_db = @import("packages/package_db.zig");
 };
 
 // Backend

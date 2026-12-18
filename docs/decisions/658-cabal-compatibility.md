@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17
 **Status:** Proposed
-**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #1040 (package-DB stack flags), #658 (Phase 4 epic)
+**Issues:** #1030 (design doc, probe harness, companion Cabal patch), #1032 (package visibility/unit-id enforcement), #1040 (package-DB stack flags), #658 (Phase 4 epic)
 **Depends on:** #1029 (GHC-compatible `rhc` CLI query and driver flags)
 
 ---
@@ -179,7 +179,7 @@ Compiler
   | `supportsDebugLevels` | `False` | No numeric `-g` levels |
   | `supportsPkgEnvFiles` | `False` | `rhc` does not read `.ghc.environment` files; `-package-env=-` is tolerated as a no-op |
   | `flagWarnMissingHomeModules` | `True` | `-Wmissing-home-modules` is accepted |
-  | `unitIdForExes` | `True` | Cabal's simple-executable invocation passes `-this-unit-id`; enforcement tracked in #1032 |
+  | `unitIdForExes` | `True` | Cabal's simple-executable invocation passes `-this-unit-id`; validated and collision-checked since #1032 |
 
 ### GHC-specific Cabal branches added by the companion patches
 
@@ -354,13 +354,13 @@ exit nonzero — **never silently ignore a codegen-changing flag**.
 | `-o <path>` | Output executable path in `--make` mode. |
 | `-O`, `-O0`, `-O1`, `-O2` | Optimisation level for the build (default in `rhc build` otherwise). |
 | `-package-db <path>` (repeatable) | Pushes a specific package database onto the ordered stack; entries are searched highest-precedence (last stack entry) first. |
-| `-clear-package-db` | Empties the ordered package-database stack. Controls artifact lookup only; source-prepended boot modules remain (#1032). |
+| `-clear-package-db` | Empties the ordered package-database stack. Controls artifact lookup and package resolution; source-prepended boot modules remain present, though home imports of hidden package-owned boot modules are rejected by #1032. |
 | `-global-package-db` | Pushes `GlobalPackageDB` (the boot-store root reported by `--print-global-package-db`) onto the stack. |
 | `-user-package-db` | Pushes `UserPackageDB` (the user store root `~/.rhc/store/<arch>-<os>-<version>`) onto the stack; an unresolvable home directory diagnoses and fails. |
 | `-no-user-package-db` | Removes `UserPackageDB` entries present in the stack at that point; a later `-user-package-db` may re-add one. RHC's default stack is `[GlobalPackageDB]`, with no implicit user DB. |
-| `-hide-all-packages` | Accepted; build starts with no exposed packages. Visibility enforcement is tracked in #1032. |
-| `-package <name>` / `-package-id <unit-id>` | Accepted and resolved against configured package DBs; missing packages must diagnose. Visibility enforcement is tracked in #1032; resolving real boot packages depends on #653/#654/#655, so the simple-executable smoke omits these flags. |
-| `-this-unit-id <id>` | Accepted; identifies the unit being built (used by Cabal's simple-executable command). Unit-id enforcement is tracked in #1032. |
+| `-hide-all-packages` | Build starts with no exposed packages. Home imports of hidden packages/modules diagnose `E019` (`package_hidden`) with a `-package` suggestion; package-owned boot sources stay source-compiled behind the scenes while user imports are filtered. |
+| `-package <name>` / `-package-id <unit-id>` | Resolved against descriptor-backed package DBs plus boot-manifest fallback metadata; unknown names/unit ids diagnose `E018` (`package_not_found`) naming the flag. Exposure is explicit-only under `-hide-all-packages` (dependencies are preloaded but stay hidden); duplicate/flat-DB policy is first-match pending #1045. |
+| `-this-unit-id <id>` | Validated for charset (`E020`) and collision-checked against known package unit ids (`E021`); salted into home-source `.rhi` cache fingerprints. Unit-qualified interface identity/registration remains #1041. |
 | `-outputdir <dir>`, `-odir <dir>`, `-hidir <dir>`, `-stubdir <dir>` | Output/artifact directory for generated per-module artifacts (normalised to the artifact directory). |
 | `-i`, `-i<dir>` | GHC import-path semantics: bare `-i` clears the search path, `-i<dir>` adds a source directory. |
 | `-I<dir>` | C include search directory; preserved for FFI/C-backend use. |
@@ -400,10 +400,15 @@ in `DriverOptions.package_db_stack` (`PackageDb = global | user | specific`):
   then the baked default global DB. The GHC-compat driver resolves its stack
   itself; `cmdBuild` no longer appends a hidden default, so
   `-clear-package-db` is effective.
-- Limits: package-DB flags control artifact lookup only. `-clear-package-db`
-  cannot hide the source-prepended boot modules, and `-hide-all-packages` /
-  `-package` / `-package-id` / `-this-unit-id` enforcement plus
-  descriptor-based package resolution remain #1032. Environment-derived stacks
+- The resolved search paths feed descriptor-backed package resolution and
+  visibility (#1032): `-hide-all-packages` / `-package` / `-package-id` /
+  `-this-unit-id` are enforced against package-layout descriptors plus the
+  shared boot manifest fallback. `-clear-package-db` cannot remove the
+  source-prepended boot modules from compilation, but home imports of hidden
+  package-owned boot modules are rejected (`E019`).
+- Limits: legacy flat DBs have no descriptors and become unexposed under
+  `-hide-all-packages`; duplicate names/versions and flat-DB policy remain
+  first-match pending #1045. Environment-derived stacks
   (`RHC_PACKAGE_PATH`/`GHC_PACKAGE_PATH`) and `-no-global-package-db` are not
   emitted by Cabal's renderer and are a #1040 follow-up.
 
@@ -488,7 +493,7 @@ Cabal `PackageDB` stack entries map to RHC as follows:
 | Query probes | All six validated by `tests/cabal_probe_test.zig` | — |
 | Library (`-c`, build/register) | Documented semantics only; `buildLib RHC` rejects with `BuildingNotSupportedWithCompiler` | #1041: RHC library build/registration arm matching Cabal's `.o`/`.hi` expectations or RHC artifact semantics |
 | Package DB read/write | Store path probes (`--print-global-package-db`) and ordered stack flags (#1040) | #1038: GHC-compatible `rhc pkg dump`/`init`/`update` and flags |
-| Boot packages (`-package`/`-package-id`) | Flags parsed; resolution depends on #653/#654/#655 and enforcement on #1032 | Real boot package exposure, visibility and unit-id wiring |
+| Boot packages (`-package`/`-package-id`) | Descriptor/fallback resolution and visibility enforcement (#1032): exposed packages preload with their `depends` closure; missing packages diagnose `E018` | #1045: duplicate-version and legacy flat-DB policy; #1041: unit-qualified interface identity/registration |
 
 The design does **not** claim end-to-end `cabal build` works in the first
 slice: it is executable-only and boot-store-backed.
@@ -520,16 +525,16 @@ slice: it is executable-only and boot-store-backed.
   consistency (`Project version == --numeric-version`).
 - **Cabal-shaped `--make` smoke** in a temp directory with absolute paths and
   `dist/build` + `dist/package.conf.inplace`: invokes
-  `rhc --make -package-env=- -hide-all-packages -this-unit-id
+  `rhc --make -package-env=- -hide-all-packages -package base -this-unit-id
   rhc-cabal-probe-0.1.0 -O0 -outputdir <abs>/dist/build -odir <abs>/dist/build
   -hidir <abs>/dist/build -stubdir <abs>/dist/build -i -i<abs> -XHaskell2010
   -fbuilding-cabal-package -clear-package-db -global-package-db
   -no-user-package-db -Wmissing-home-modules -v0 <abs>/Main.hs -o
   <abs>/dist/build/rhc-cabal-probe`, then runs the binary and
-  asserts stdout `rhc-cabal-probe\n`. It deliberately omits `-package`/
-  `-package-id` (boot packages not yet available; enforcement tracked in
-  #1032); `-clear-package-db` plus `-global-package-db` exercises the #1040
-  stack flags while retaining the boot package database.
+  asserts stdout `rhc-cabal-probe\n`. `-package base` exposes the boot
+  package under `-hide-all-packages` (#1032); `-clear-package-db` plus
+  `-global-package-db` exercises the #1040 stack flags while retaining the
+  boot package database.
 
 The skip gate is deliberately narrow: both integration tests run
 `rhc --numeric-version` first and return `error.SkipZigTest` only when exit is
@@ -609,10 +614,12 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    ordered `-clear-package-db`/`-global-package-db`/`-user-package-db`/
    `-package-db`/`-no-user-package-db` stack covers the driver contract;
    environment parity remains a follow-up.
-4. **Boot package resolution and driver flag enforcement**: `-package`/
-   `-package-id` resolution and real boot package exposure depend on
-   #653/#654/#655 and visibility/unit-id enforcement on #1032; the smoke test
-   omits those flags.
+4. **Package visibility follow-ups (#1032 → #1045/#1041)**: #1032 enforces
+   `-hide-all-packages` / `-package` / `-package-id` / `-this-unit-id` against
+   descriptor-backed metadata plus boot-manifest fallback. Duplicate
+   names/versions and legacy flat-DB exposure policy are deterministic
+   first-match pending #1045; unit-qualified interface identity and package
+   registration remain #1041.
 5. **Library builds and `-c` integration (#1041)**: implement the RHC library
    build/registration arm and per-module artifact mapping needed by Cabal
    library stanzas; currently only executable `--make` plus documented `-c`
@@ -634,9 +641,10 @@ Known limitations of this design slice, each tracked by a GitHub issue:
 - Issue #1029 — `rhc` GHC-compatible query flags and driver invocation.
 - Issue #1040 — GHC-compat driver package-database stack flags.
 - Issue #658 — Epic: Phase 4 Cabal compatibility.
-- Follow-ups: #1032 (visibility/unit-id enforcement), #1038 (`rhc pkg`
-  GHC-compatible package DB protocol), #1039 (compile/validate patches and
-  `cabal-install` wiring), #1041 (library builds and package registration).
+- Issues #1032 (visibility/unit-id enforcement), #1038 (`rhc pkg`
+  GHC-compatible package DB protocol), #1040 (package-DB stack flags), #1041
+  (library builds, unit-qualified identity and package registration), #1045
+  (duplicate/flat package DB policy).
 - `docs/decisions/0008-rhc-internal-package-ecosystem.md` — Phase 4 north-star
   and package-tool naming (`rhc-pkg` vision vs implemented `rhc pkg`).
 - `docs/plans/2026-03-31-package-store-design.md` — JSON package store layout.

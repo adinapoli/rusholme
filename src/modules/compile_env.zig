@@ -68,6 +68,8 @@ const core_ast = @import("../core/ast.zig");
 const mod_iface = @import("mod_iface.zig");
 const import_filter_mod = @import("import_filter.zig");
 const module_graph = @import("module_graph.zig");
+const package_db = @import("../packages/package_db.zig");
+const descriptor_mod = @import("../packages/descriptor.zig");
 
 pub const UniqueSupply = naming_mod.UniqueSupply;
 pub const Name = naming_mod.Name;
@@ -187,6 +189,13 @@ pub const CompileEnv = struct {
     /// Tracked in: https://github.com/adinapoli/rusholme/issues/652
     package_dbs: []const []const u8,
 
+    /// Package visibility and unit-id selection from the driver.
+    ///
+    /// Resolved against the descriptor-bearing package databases during
+    /// `compileProgramWithOptions`; see package_db.zig for the selection
+    /// policy.
+    package_selection: package_db.Selection = .{},
+
     // ── Lifecycle ─────────────────────────────────────────────────────────
 
     /// Create an empty compilation session with no package-database paths.
@@ -206,6 +215,7 @@ pub const CompileEnv = struct {
             .dict_names_map = .{},
             .cached_bc_paths = .{},
             .package_dbs = &.{},
+            .package_selection = .{},
         };
     }
 
@@ -811,6 +821,23 @@ pub const SourceModule = struct {
     /// source path). Unlike `source_path`, setting this never enables cache
     /// reads/writes, so read-only commands can still render source locations.
     display_path: ?[]const u8 = null,
+    /// Owning package name, or `null` for home/user modules.
+    ///
+    /// Boot source modules carry the package that ships them; used to apply
+    /// package visibility filtering to user imports.
+    package_name: ?[]const u8 = null,
+};
+
+/// Options for `compileProgramWithOptions`.
+pub const CompileOptions = struct {
+    /// Package visibility and unit-id selection from the driver.
+    package_selection: package_db.Selection = .{},
+};
+
+/// Result of a whole-program compilation session.
+pub const CompileProgramResult = struct {
+    env: CompileEnv,
+    result: CompileResult,
 };
 
 /// The result of a whole-program compilation.
@@ -856,12 +883,59 @@ pub fn compileProgram(
     io: std.Io,
     modules: []const SourceModule,
     package_dbs: []const []const u8,
-) std.mem.Allocator.Error!struct { env: CompileEnv, result: CompileResult } {
+) std.mem.Allocator.Error!CompileProgramResult {
+    return compileProgramWithOptions(alloc, io, modules, package_dbs, .{});
+}
+
+/// Like `compileProgram`, with driver package-selection options.
+///
+/// Resolves the package database stack into a descriptor-backed registry and
+/// applies `options.package_selection`: hidden packages and unexposed modules
+/// are rejected for home imports, exposed packages plus their transitive
+/// `depends` closure are preloaded, and a validated `-this-unit-id` is salted
+/// into home-source `.rhi` fingerprints.
+pub fn compileProgramWithOptions(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    modules: []const SourceModule,
+    package_dbs: []const []const u8,
+    options: CompileOptions,
+) std.mem.Allocator.Error!CompileProgramResult {
     var env = CompileEnv.init(alloc);
     env.package_dbs = package_dbs;
+    env.package_selection = options.package_selection;
     errdefer env.deinit();
 
-    // ── Phase 0: Eagerly preload every cached module from every db ──
+    const invalid_span = span_mod.SourceSpan.init(
+        span_mod.SourcePos.invalid(),
+        span_mod.SourcePos.invalid(),
+    );
+
+    var registry = try package_db.Registry.load(alloc, io, package_dbs);
+    defer registry.deinit();
+
+    var resolved = package_db.resolveSelection(alloc, &registry, options.package_selection) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const selection_err: package_db.SelectionError = @errorCast(err);
+        const msg = try selectionErrorMessage(alloc, &registry, options.package_selection, selection_err);
+        try env.diags.emit(alloc, .{
+            .severity = .@"error",
+            .code = selectionErrorCode(selection_err),
+            .span = invalid_span,
+            .message = msg,
+        });
+        return .{
+            .env = env,
+            .result = .{
+                .core = .{ .data_decls = &.{}, .binds = &.{} },
+                .had_errors = true,
+                .module_order = &.{},
+            },
+        };
+    };
+    defer resolved.deinit();
+
+    // ── Phase 0: Preload exposed packages and their depends closure ──
     //
     // `ModIface` does not yet serialise its imports, so when a downstream
     // module resolves `import Prelude` via package-db we cannot follow
@@ -870,19 +944,26 @@ pub fn compileProgram(
     // would never get into the link set — yielding `undefined reference`
     // errors at the linker step.
     //
-    // Walk every `--package-db` recursively for `*.rhi` files, register
-    // each interface (with the same unique-supply bump and bc-path
-    // stash logic as the topo-time package-db hit), and let the rest
-    // of the pipeline find them already-loaded.
+    // Walk the install directories of exposed packages plus their transitive
+    // `depends` closure for `*.rhi` files, register each interface (with
+    // bc-path stash logic matching the topo-time package-db hit), and let
+    // the rest of the pipeline find them already-loaded. Legacy flat DBs are
+    // searchable only when packages are not hidden. Hidden packages are not
+    // preloaded unless an exposed package depends on them.
     //
     // The preload is best-effort: any I/O / parse failure on a single
-    // file is silently treated as a miss (matches `tryLoadFromPackageDbs`
-    // semantics).  A future refactor that adds `imports` to `ModIface`
-    // (issue: TBD) would let us drop this and walk only the needed
-    // subgraph.
-    for (package_dbs) |db| {
-        preloadPackageDb(alloc, io, &env, db) catch {};
-    }
+    // file is silently treated as a miss (matches `resolveExternalModule`
+    // semantics). A future refactor that adds `imports` to `ModIface`
+    // (tracked in: https://github.com/adinapoli/rusholme/issues/1044) would
+    // let us drop this and walk only the needed subgraph.
+    try preloadSelectedPackages(
+        alloc,
+        io,
+        &env,
+        &registry,
+        &resolved,
+        options.package_selection.hide_all_packages,
+    );
 
     // ── Phase 1: Parse all modules once and cache ──────────────────────────
     //
@@ -958,8 +1039,23 @@ pub fn compileProgram(
         }
     }
 
+    // Build a name → SourceModule map for O(1) lookup (last entry wins,
+    // matching the compile-session semantics for duplicate module names).
+    var src_map: std.StringHashMapUnmanaged(SourceModule) = .{};
+    defer src_map.deinit(alloc);
+    for (modules) |m| {
+        try src_map.put(alloc, m.module_name, m);
+    }
+
     var graph = ModuleGraph.init(alloc);
     defer graph.deinit();
+
+    // Modules that must be skipped: either they imported a hidden package
+    // module, or a dependency failed to resolve. Blocked status propagates
+    // through imports so downstream modules are not compiled against missing
+    // interfaces (which would otherwise emit cascading unbound-name errors).
+    var blocked: std.StringHashMapUnmanaged(void) = .{};
+    defer blocked.deinit(alloc);
 
     // Record the source span of the first `import` declaration that names
     // each imported module. Used in Phase 3 to attach a non-trivial span to
@@ -973,12 +1069,49 @@ pub fn compileProgram(
         const mod_name = entry.key_ptr.*;
         const parsed = entry.value_ptr.*;
         _ = try graph.addModule(mod_name);
+        const importer = src_map.get(mod_name);
+        const importer_is_home = if (importer) |m| m.package_name == null else true;
         for (parsed.imports) |imp| {
-            try graph.addEdge(mod_name, imp.module_name);
             // Only record the first span we see for a given imported name;
             // it's the one we point at when the import can't be resolved.
             const gop = try import_spans.getOrPut(alloc, imp.module_name);
             if (!gop.found_existing) gop.value_ptr.* = imp.span;
+
+            if (importer_is_home) {
+                const vis = try checkImportVisibility(
+                    alloc,
+                    io,
+                    imp.module_name,
+                    &src_map,
+                    &registry,
+                    &resolved,
+                    options.package_selection.hide_all_packages,
+                );
+                switch (vis) {
+                    .visible => {},
+                    .hidden => |hidden| {
+                        // Synthetic implicit Prelude imports carry an invalid
+                        // span; point at the importing module declaration.
+                        const diag_span = if (imp.span.start.isValid() and imp.span.end.isValid())
+                            imp.span
+                        else
+                            parsed.span;
+                        const msg = try hiddenImportMessage(alloc, imp.module_name, hidden);
+                        try env.diags.emit(alloc, .{
+                            .severity = .@"error",
+                            .code = .package_hidden,
+                            .span = diag_span,
+                            .message = msg,
+                        });
+                        try blocked.put(alloc, mod_name, {});
+                        // Do not add an edge to a module the importer may not
+                        // use; hidden external packages do not need to enter
+                        // the build graph for a blocked home import.
+                        continue;
+                    },
+                }
+            }
+            try graph.addEdge(mod_name, imp.module_name);
         }
     }
 
@@ -999,13 +1132,6 @@ pub fn compileProgram(
         };
     }
 
-    // Build a name → SourceModule map for O(1) lookup.
-    var src_map: std.StringHashMapUnmanaged(SourceModule) = .{};
-    defer src_map.deinit(alloc);
-    for (modules) |m| {
-        try src_map.put(alloc, m.module_name, m);
-    }
-
     // ── Phase 3: Compile each module (with .rhi cache check) ──────────────
     //
     // For each module in topo order:
@@ -1023,61 +1149,113 @@ pub fn compileProgram(
     // pre-built `.rhi` and register it without compilation.
     for (topo.order) |mod_name| {
         if (src_map.get(mod_name) == null) {
-            // Module not provided as source: try to resolve via package-dbs.
-            if (try tryLoadFromPackageDbs(alloc, io, mod_name, package_dbs)) |hit| {
-                const iface = hit.iface;
-                // Advance the shared `UniqueSupply` past every unique the
-                // cached interface lays claim to.  Without this, a
-                // downstream module compiled from source would fresh-
-                // allocate uniques starting at 1000 and collide with the
-                // upstream's exports (issue #839).
-                const claimed = mod_iface.maxUniqueInIface(iface);
+            // Preloaded interfaces were registered from an exposed package
+            // (or its depends closure) in Phase 0. Advance the unique supply
+            // past their exports without re-reading the artifact.
+            if (env.ifaces.get(mod_name)) |preloaded_iface| {
+                const claimed = mod_iface.maxUniqueInIface(preloaded_iface);
                 if (claimed >= env.u_supply.next) env.u_supply.next = claimed + 1;
-
-                const ce = try deserialiseClassEnvFromIface(alloc, iface);
-                const owned_name = try alloc.dupe(u8, mod_name);
-                try env.class_envs.put(alloc, owned_name, ce);
-                const dict_names = try deserialiseDictNamesFromIface(alloc, iface);
-                try env.dict_names_map.put(alloc, owned_name, dict_names);
-                const empty_core = CoreProgram{ .data_decls = &.{}, .binds = &.{} };
-                try env.register(mod_name, iface, empty_core);
-
-                // Stash the sibling `.bc` path so the downstream LLVM
-                // link step pulls in the cached module's code instead
-                // of producing an empty module.  When `null`, the
-                // caller is expected to have arranged code via the
-                // source-prepend fallback (typical during bootstrap).
-                if (hit.bc_path) |bcp| {
-                    try env.cached_bc_paths.put(alloc, try alloc.dupe(u8, mod_name), bcp);
-                }
+                continue;
             }
-            // Module not found in source or any package-db: emit a structured
-            // diagnostic so the user gets a clear "Could not find module" error
-            // instead of spurious downstream "unbound variable" messages.
-            else {
-                const msg = try std.fmt.allocPrint(
-                    alloc,
-                    "Could not find module '{s}' in source or any --package-db path",
-                    .{mod_name},
-                );
-                // Point at the first `import <mod_name>` declaration we
-                // recorded during graph build. If — somehow — no source
-                // module imports this name (the topo sort dragged it in by
-                // another route), fall back to invalid positions.
-                const diag_span = import_spans.get(mod_name) orelse span_mod.SourceSpan.init(
-                    span_mod.SourcePos.invalid(),
-                    span_mod.SourcePos.invalid(),
-                );
-                try env.diags.emit(alloc, .{
-                    .severity = .@"error",
-                    .code = .module_not_found,
-                    .span = diag_span,
-                    .message = msg,
-                });
+
+            // Module not provided as source: resolve via descriptor-bearing
+            // package directories or (when not hiding packages) legacy flat
+            // DB roots.
+            const resolution = try resolveExternalModule(
+                alloc,
+                io,
+                mod_name,
+                &registry,
+                &resolved,
+                options.package_selection.hide_all_packages,
+            );
+            switch (resolution) {
+                .found => |hit| {
+                    const iface = hit.iface;
+                    // Advance the shared `UniqueSupply` past every unique the
+                    // cached interface lays claim to.  Without this, a
+                    // downstream module compiled from source would fresh-
+                    // allocate uniques starting at 1000 and collide with the
+                    // upstream's exports (issue #839).
+                    const claimed = mod_iface.maxUniqueInIface(iface);
+                    if (claimed >= env.u_supply.next) env.u_supply.next = claimed + 1;
+
+                    const ce = try deserialiseClassEnvFromIface(alloc, iface);
+                    const owned_name = try alloc.dupe(u8, mod_name);
+                    try env.class_envs.put(alloc, owned_name, ce);
+                    const dict_names = try deserialiseDictNamesFromIface(alloc, iface);
+                    try env.dict_names_map.put(alloc, owned_name, dict_names);
+                    const empty_core = CoreProgram{ .data_decls = &.{}, .binds = &.{} };
+                    try env.register(mod_name, iface, empty_core);
+
+                    // Stash the sibling `.bc` path so the downstream LLVM
+                    // link step pulls in the cached module's code instead
+                    // of producing an empty module.  When `null`, the
+                    // caller is expected to have arranged code via the
+                    // source-prepend fallback (typical during bootstrap).
+                    if (hit.bc_path) |bcp| {
+                        try env.cached_bc_paths.put(alloc, try alloc.dupe(u8, mod_name), bcp);
+                    }
+                },
+                .hidden_package => |pkg_name| {
+                    try emitExternalPackageHidden(
+                        alloc,
+                        &env,
+                        mod_name,
+                        .{ .hidden_package = pkg_name },
+                        import_spans.get(mod_name),
+                    );
+                    try blocked.put(alloc, mod_name, {});
+                },
+                .unexposed_module => |pkg_name| {
+                    try emitExternalPackageHidden(
+                        alloc,
+                        &env,
+                        mod_name,
+                        .{ .unexposed_module = pkg_name },
+                        import_spans.get(mod_name),
+                    );
+                    try blocked.put(alloc, mod_name, {});
+                },
+                .hidden_flat_db => {
+                    try emitExternalPackageHidden(
+                        alloc,
+                        &env,
+                        mod_name,
+                        .hidden_flat_db,
+                        import_spans.get(mod_name),
+                    );
+                    try blocked.put(alloc, mod_name, {});
+                },
+                // Module not found in source or any package-db: emit a
+                // structured diagnostic so the user gets a clear "Could not
+                // find module" error instead of spurious downstream
+                // "unbound variable" messages.
+                .missing => {
+                    const msg = try std.fmt.allocPrint(
+                        alloc,
+                        "Could not find module '{s}' in source or any --package-db path",
+                        .{mod_name},
+                    );
+                    // Point at the first `import <mod_name>` declaration we
+                    // recorded during graph build. If — somehow — no source
+                    // module imports this name (the topo sort dragged it in by
+                    // another route), fall back to invalid positions.
+                    const diag_span = import_spans.get(mod_name) orelse span_mod.SourceSpan.init(
+                        span_mod.SourcePos.invalid(),
+                        span_mod.SourcePos.invalid(),
+                    );
+                    try env.diags.emit(alloc, .{
+                        .severity = .@"error",
+                        .code = .module_not_found,
+                        .span = diag_span,
+                        .message = msg,
+                    });
+                    try blocked.put(alloc, mod_name, {});
+                },
             }
-            // In both cases (resolved from package-db, or not found anywhere)
-            // this module has no source entry — skip to the next without
-            // attempting source compilation.
+            // In every case this module has no source entry — skip to the
+            // next without attempting source compilation.
             continue;
         }
         const m = src_map.get(mod_name).?;
@@ -1098,8 +1276,15 @@ pub fn compileProgram(
             mod_iface.rhiPath(alloc, sp) catch null
         else
             null;
+        // `-this-unit-id` salts only home-source `.rhi` caches; package
+        // source caches stay keyed on module identity until #1041 adds
+        // unit-qualified interface identity and registration.
+        const cache_unit_id: ?[]const u8 = if (m.package_name == null)
+            options.package_selection.this_unit_id
+        else
+            null;
         const expected_fp: ?u64 = if (rhi_p != null)
-            mod_iface.computeFingerprint(m.source, dep_fps.items)
+            mod_iface.computeFingerprintWithUnit(m.source, cache_unit_id, dep_fps.items)
         else
             null;
 
@@ -1157,6 +1342,13 @@ pub fn compileProgram(
             pd.diagnostics.clearRetainingCapacity();
         }
 
+        // Skip modules blocked by hidden package imports or failed
+        // dependencies, propagating the block to dependents as we go.
+        if (blocked.contains(mod_name) or importsBlocked(env.parsed_modules.get(mod_name), &blocked)) {
+            try blocked.put(alloc, mod_name, {});
+            continue;
+        }
+
         // Always compile from source to produce the Core program.
         {
             const parsed = env.parsed_modules.get(mod_name);
@@ -1207,6 +1399,275 @@ pub fn compileProgram(
 }
 
 // ── Package-database helpers ──────────────────────────────────────────────
+
+/// A package-visibility rejection for an import.
+const HiddenImport = union(enum) {
+    hidden_package: []const u8,
+    unexposed_module: []const u8,
+    hidden_flat_db,
+};
+
+const ImportVisibility = union(enum) {
+    visible,
+    hidden: HiddenImport,
+};
+
+/// Typed external-module resolution result.
+const ExternalResolution = union(enum) {
+    found: PkgDbHit,
+    hidden_package: []const u8,
+    unexposed_module: []const u8,
+    hidden_flat_db,
+    missing,
+};
+
+fn selectionErrorCode(err: package_db.SelectionError) diag_mod.DiagnosticCode {
+    return switch (err) {
+        error.PackageNotFound, error.PackageIdNotFound => .package_not_found,
+        error.InvalidUnitId => .invalid_unit_id,
+        error.UnitIdCollision => .unit_id_collision,
+    };
+}
+
+fn selectionErrorMessage(
+    alloc: std.mem.Allocator,
+    registry: *const package_db.Registry,
+    selection: package_db.Selection,
+    err: package_db.SelectionError,
+) std.mem.Allocator.Error![]u8 {
+    switch (err) {
+        error.PackageNotFound => {
+            var missing: []const u8 = "";
+            for (selection.packages) |name| {
+                if (registry.findByName(name) == null) {
+                    missing = name;
+                    break;
+                }
+            }
+            return std.fmt.allocPrint(
+                alloc,
+                "package '{s}' not found (flag '-package'); check the package database stack",
+                .{missing},
+            );
+        },
+        error.PackageIdNotFound => {
+            var missing: []const u8 = "";
+            for (selection.package_ids) |unit_id| {
+                if (registry.findByUnitId(unit_id) == null) {
+                    missing = unit_id;
+                    break;
+                }
+            }
+            return std.fmt.allocPrint(
+                alloc,
+                "package unit id '{s}' not found (flag '-package-id'); check the package database stack",
+                .{missing},
+            );
+        },
+        error.InvalidUnitId => return std.fmt.allocPrint(
+            alloc,
+            "invalid unit id '{s}' for flag '-this-unit-id': must be non-empty without whitespace, control characters, or path separators",
+            .{selection.this_unit_id orelse ""},
+        ),
+        error.UnitIdCollision => {
+            const unit_id = selection.this_unit_id orelse "";
+            if (registry.findByUnitId(unit_id)) |pkg| {
+                return std.fmt.allocPrint(
+                    alloc,
+                    "unit id '{s}' for flag '-this-unit-id' collides with package '{s}-{s}'",
+                    .{ unit_id, pkg.desc.name, pkg.desc.version },
+                );
+            }
+            return std.fmt.allocPrint(
+                alloc,
+                "unit id '{s}' for flag '-this-unit-id' collides with an existing package unit id",
+                .{unit_id},
+            );
+        },
+    }
+}
+
+fn sourceModuleVisibility(
+    registry: *const package_db.Registry,
+    resolved: *const package_db.ResolvedSelection,
+    hide_all: bool,
+    package_name: []const u8,
+) ImportVisibility {
+    for (registry.packages.items) |*pkg| {
+        if (std.mem.eql(u8, pkg.desc.name, package_name)) {
+            return if (resolved.isPackageExposed(pkg))
+                .visible
+            else
+                .{ .hidden = .{ .hidden_package = package_name } };
+        }
+    }
+    // An owner not present in the loaded registry can still come from a
+    // compiler-internal boot source module; under -hide-all-packages it is
+    // not exposed by any descriptor, so treat it as hidden.
+    return if (hide_all)
+        .{ .hidden = .{ .hidden_package = package_name } }
+    else
+        .visible;
+}
+
+/// Check whether an external module (not among the source modules) is
+/// visible to home imports, using descriptor `exposed-modules` metadata and
+/// legacy flat DB roots.
+fn checkExternalVisibility(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    module_name: []const u8,
+    registry: *const package_db.Registry,
+    resolved: *const package_db.ResolvedSelection,
+    hide_all: bool,
+) std.mem.Allocator.Error!ImportVisibility {
+    if (registry.findExposingModule(module_name)) |pkg| {
+        return if (resolved.isPackageExposed(pkg))
+            .visible
+        else
+            .{ .hidden = .{ .hidden_package = pkg.desc.name } };
+    }
+
+    const rel = try moduleNameToRhiRelPath(alloc, module_name);
+    defer alloc.free(rel);
+
+    // A package-layout DB may contain a `.rhi` for a module its descriptor
+    // does not expose; report that distinctly from a missing module.
+    for (registry.packages.items) |pkg| {
+        const dir = pkg.install_dir orelse continue;
+        const candidate = try std.fs.path.join(alloc, &.{ dir, rel });
+        defer alloc.free(candidate);
+        if (pathExists(io, candidate)) {
+            return .{ .hidden = .{ .unexposed_module = pkg.desc.name } };
+        }
+    }
+
+    // Legacy flat DBs have no descriptors; they are searchable only when
+    // packages are not all hidden. Shape policy tracked in #1045.
+    for (registry.flat_dbs.items) |db| {
+        const candidate = try std.fs.path.join(alloc, &.{ db, rel });
+        defer alloc.free(candidate);
+        if (pathExists(io, candidate)) {
+            if (hide_all) return .{ .hidden = .hidden_flat_db };
+            return .visible;
+        }
+    }
+    return .visible;
+}
+
+fn checkImportVisibility(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    module_name: []const u8,
+    src_map: *const std.StringHashMapUnmanaged(SourceModule),
+    registry: *const package_db.Registry,
+    resolved: *const package_db.ResolvedSelection,
+    hide_all: bool,
+) std.mem.Allocator.Error!ImportVisibility {
+    if (src_map.get(module_name)) |target| {
+        if (target.package_name) |package_name| {
+            return sourceModuleVisibility(registry, resolved, hide_all, package_name);
+        }
+        return .visible;
+    }
+    return checkExternalVisibility(alloc, io, module_name, registry, resolved, hide_all);
+}
+
+fn hiddenImportMessage(
+    alloc: std.mem.Allocator,
+    module_name: []const u8,
+    hidden: HiddenImport,
+) std.mem.Allocator.Error![]u8 {
+    return switch (hidden) {
+        .hidden_package => |package_name| std.fmt.allocPrint(
+            alloc,
+            "Could not load module '{s}': it is hidden because package '{s}' is hidden; use -package {s} to expose it",
+            .{ module_name, package_name, package_name },
+        ),
+        .unexposed_module => |package_name| std.fmt.allocPrint(
+            alloc,
+            "Could not load module '{s}': it is not exposed by package '{s}'; check the descriptor's exposed-modules",
+            .{ module_name, package_name },
+        ),
+        .hidden_flat_db => std.fmt.allocPrint(
+            alloc,
+            "Could not load module '{s}': legacy flat package database entries are hidden by -hide-all-packages; package the module in a descriptor-bearing package database",
+            .{module_name},
+        ),
+    };
+}
+
+fn emitExternalPackageHidden(
+    alloc: std.mem.Allocator,
+    env: *CompileEnv,
+    module_name: []const u8,
+    hidden: HiddenImport,
+    span: ?span_mod.SourceSpan,
+) std.mem.Allocator.Error!void {
+    const msg = try hiddenImportMessage(alloc, module_name, hidden);
+    const invalid = span_mod.SourceSpan.init(
+        span_mod.SourcePos.invalid(),
+        span_mod.SourcePos.invalid(),
+    );
+    try env.diags.emit(alloc, .{
+        .severity = .@"error",
+        .code = .package_hidden,
+        .span = span orelse invalid,
+        .message = msg,
+    });
+}
+
+fn importsBlocked(
+    parsed: ?ast_mod.Module,
+    blocked: *const std.StringHashMapUnmanaged(void),
+) bool {
+    const module = parsed orelse return false;
+    for (module.imports) |imp| {
+        if (blocked.contains(imp.module_name)) return true;
+    }
+    return false;
+}
+
+/// Preload interfaces for exposed packages plus their transitive `depends`
+/// closure. Legacy flat DB roots are preloaded only when packages are not
+/// all hidden.
+fn preloadSelectedPackages(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    env: *CompileEnv,
+    registry: *const package_db.Registry,
+    resolved: *const package_db.ResolvedSelection,
+    hide_all: bool,
+) std.mem.Allocator.Error!void {
+    var seen: std.AutoHashMapUnmanaged(*const package_db.Package, void) = .{};
+    defer seen.deinit(alloc);
+    var queue: std.ArrayListUnmanaged(*const package_db.Package) = .empty;
+    defer queue.deinit(alloc);
+
+    for (registry.packages.items) |*pkg| {
+        if (resolved.isPackageExposed(pkg)) try queue.append(alloc, pkg);
+    }
+
+    var index: usize = 0;
+    while (index < queue.items.len) : (index += 1) {
+        const pkg = queue.items[index];
+        const gop = try seen.getOrPut(alloc, pkg);
+        if (gop.found_existing) continue;
+
+        if (pkg.install_dir) |dir| {
+            preloadPackageDbDir(alloc, io, env, dir, "") catch {};
+        }
+        for (pkg.desc.depends) |dep_id| {
+            if (registry.findByUnitId(dep_id)) |dep| try queue.append(alloc, dep);
+        }
+    }
+
+    if (!hide_all) {
+        for (registry.flat_dbs.items) |db| {
+            preloadPackageDbDir(alloc, io, env, db, "") catch {};
+        }
+    }
+}
 
 /// Convert a fully-qualified Haskell module name to a relative `.rhi` path.
 ///
@@ -1420,84 +1881,123 @@ fn preloadSingleRhi(
     try env.cached_bc_paths.put(alloc, try alloc.dupe(u8, mod_name), bc_abs);
 }
 
-/// Hit metadata returned by `tryLoadFromPackageDbs`.
+/// Hit metadata returned by external package-database resolution.
 ///
 /// `bc_path` is the path of a sibling `.bc` artifact next to the matching
 /// `.rhi`, or `null` if no such artifact exists.  Caller-owned (allocated
-/// in the same allocator passed to `tryLoadFromPackageDbs`).
+/// in the same allocator passed to the resolver).
 pub const PkgDbHit = struct {
     iface: mod_iface.ModIface,
     bc_path: ?[]const u8 = null,
 };
 
-/// Search `package_dbs` (in order) for a pre-built `.rhi` for `module_name`.
+fn readPackageDbHit(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    rhi_abs: []const u8,
+) std.mem.Allocator.Error!?PkgDbHit {
+    const data = std.Io.Dir.readFileAlloc(
+        .cwd(),
+        io,
+        rhi_abs,
+        alloc,
+        .limited(16 * 1024 * 1024),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer alloc.free(data);
+
+    const iface = mod_iface.readRhi(alloc, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    // Reject format-version mismatches so that stale package-db files do not
+    // silently corrupt the compilation session.
+    if (iface.format_version != mod_iface.rhi_format_version) return null;
+
+    // Probe for a sibling `<module>.bc` next to the `.rhi` so the downstream
+    // link step can pull the cached module's code in instead of having to
+    // re-source-compile it. The probe is non-fatal: a missing .bc just means
+    // we still skip the frontend but the caller must arrange code elsewhere
+    // (typically: keep source-prepending the boot modules until the store is
+    // fully populated).
+    const stem_len = rhi_abs.len - ".rhi".len;
+    const bc_abs = try std.fmt.allocPrint(alloc, "{s}.bc", .{rhi_abs[0..stem_len]});
+    if (!pathExists(io, bc_abs)) {
+        alloc.free(bc_abs);
+        return .{ .iface = iface, .bc_path = null };
+    }
+    return .{ .iface = iface, .bc_path = bc_abs };
+}
+
+/// Resolve an external module against descriptor-bearing package DBs and
+/// legacy flat roots.
 ///
-/// Both layouts are supported:
+/// Returns `found` with the loaded interface, `hidden_package` when the
+/// owning package is not exposed, `unexposed_module` when the owning
+/// descriptor does not list the module in `exposed-modules`,
+/// `hidden_flat_db` when the module only exists in a legacy flat DB under
+/// `-hide-all-packages`, or `missing`.
+fn resolveExternalModule(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    module_name: []const u8,
+    registry: *const package_db.Registry,
+    resolved: *const package_db.ResolvedSelection,
+    hide_all: bool,
+) std.mem.Allocator.Error!ExternalResolution {
+    switch (try checkExternalVisibility(alloc, io, module_name, registry, resolved, hide_all)) {
+        .visible => {},
+        .hidden => |hidden| return switch (hidden) {
+            .hidden_package => |name| .{ .hidden_package = name },
+            .unexposed_module => |name| .{ .unexposed_module = name },
+            .hidden_flat_db => .hidden_flat_db,
+        },
+    }
+
+    const rel = try moduleNameToRhiRelPath(alloc, module_name);
+    defer alloc.free(rel);
+
+    if (registry.findExposingModule(module_name)) |pkg| {
+        const dir = pkg.install_dir orelse return .missing;
+        const rhi_abs = try std.fs.path.join(alloc, &.{ dir, rel });
+        defer alloc.free(rhi_abs);
+        if (try readPackageDbHit(alloc, io, rhi_abs)) |hit| return .{ .found = hit };
+        return .missing;
+    }
+
+    for (registry.flat_dbs.items) |db| {
+        const rhi_abs = try std.fs.path.join(alloc, &.{ db, rel });
+        defer alloc.free(rhi_abs);
+        if (try readPackageDbHit(alloc, io, rhi_abs)) |hit| return .{ .found = hit };
+    }
+    return .missing;
+}
+
+/// Search `package_dbs` for a pre-built `.rhi` for `module_name` using the
+/// default selection (all packages exposed, flat DBs searchable).
 ///
-/// - Package layout (`<db>/<pkg>-<version>/...`): detected when any direct
-///   subdirectory of `db` contains a `.rhc-pkg` descriptor.  Only
-///   descriptor-bearing package directories are searched; stale flat artifacts
-///   at the database root are ignored.
-/// - Legacy flat layout: `<db>/<Module/Path>.rhi`.
-///
-/// Returns the first match as `PkgDbHit` (deserialized `ModIface` plus the
-/// sibling `.bc` path when present), or `null` if no package-db contains a
-/// file for this module.  Parse errors and I/O failures are silently treated
-/// as misses.
-///
-/// No fingerprint validation is performed — package-db interfaces are
-/// pre-built and assumed stable.
+/// Kept as a thin convenience wrapper for callers/tests that do not carry a
+/// driver `Selection`; `compileProgramWithOptions` uses the preloaded
+/// `Registry` and `ResolvedSelection` directly via `resolveExternalModule`.
 fn tryLoadFromPackageDbs(
     alloc: std.mem.Allocator,
     io: std.Io,
     module_name: []const u8,
     package_dbs: []const []const u8,
-) std.mem.Allocator.Error!?PkgDbHit {
+) package_db.ResolveError!?PkgDbHit {
     if (package_dbs.len == 0) return null;
 
-    const rel = try moduleNameToRhiRelPath(alloc, module_name);
-    defer alloc.free(rel);
+    var registry = try package_db.Registry.load(alloc, io, package_dbs);
+    defer registry.deinit();
+    var resolved = try package_db.resolveSelection(alloc, &registry, .{});
+    defer resolved.deinit();
 
-    for (package_dbs) |db| {
-        const rhi_abs = (try findRhiInDb(alloc, io, db, rel)) orelse continue;
-        defer alloc.free(rhi_abs);
-
-        const data = std.Io.Dir.readFileAlloc(
-            .cwd(),
-            io,
-            rhi_abs,
-            alloc,
-            .limited(16 * 1024 * 1024),
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        defer alloc.free(data);
-
-        const iface = mod_iface.readRhi(alloc, data) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-
-        // Reject format-version mismatches so that stale package-db files
-        // do not silently corrupt the compilation session.
-        if (iface.format_version != mod_iface.rhi_format_version) continue;
-
-        // Probe for a sibling `<module>.bc` next to the `.rhi` so the
-        // downstream link step can pull the cached module's code in instead
-        // of having to re-source-compile it.  The probe is non-fatal: a
-        // missing .bc just means we still skip the frontend but the caller
-        // must arrange code elsewhere (typically: keep source-prepending the
-        // boot modules until the store is fully populated).
-        const stem_len = rhi_abs.len - ".rhi".len;
-        const bc_abs = try std.fmt.allocPrint(alloc, "{s}.bc", .{rhi_abs[0..stem_len]});
-        if (!pathExists(io, bc_abs)) {
-            alloc.free(bc_abs);
-            return .{ .iface = iface, .bc_path = null };
-        }
-        return .{ .iface = iface, .bc_path = bc_abs };
-    }
-    return null;
+    return switch (try resolveExternalModule(alloc, io, module_name, &registry, &resolved, false)) {
+        .found => |hit| hit,
+        else => null,
+    };
 }
 
 // ── Implicit Prelude helpers ──────────────────────────────────────────────
@@ -2536,6 +3036,7 @@ fn writePackageDescriptor(
     pkg_dir: []const u8,
     pkg_name: []const u8,
     pkg_version: []const u8,
+    exposed_modules: []const []const u8,
 ) !void {
     const desc_rel = try std.fmt.allocPrint(alloc, "{s}-{s}.rhc-pkg", .{ pkg_name, pkg_version });
     defer alloc.free(desc_rel);
@@ -2546,7 +3047,13 @@ fn writePackageDescriptor(
     defer alloc.free(tmp_root);
     const abs = try std.fs.path.join(alloc, &.{ tmp_root, rel });
     defer alloc.free(abs);
-    const content = try std.fmt.allocPrint(alloc, "name = \"{s}\"\nversion = \"{s}\"\n", .{ pkg_name, pkg_version });
+    const desc = descriptor_mod.PackageDescriptor{
+        .name = pkg_name,
+        .version = pkg_version,
+        .exposed_modules = exposed_modules,
+        .depends = &.{},
+    };
+    const content = try descriptor_mod.format(desc, alloc);
     defer alloc.free(content);
     const file = try std.Io.Dir.createFile(.cwd(), io, abs, .{ .truncate = true });
     defer file.close(io);
@@ -2562,7 +3069,7 @@ test "tryLoadFromPackageDbs: package layout finds nested rhi and sibling bc" {
     const io = testing.io;
     const sep = std.fs.path.sep;
 
-    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0", &.{"Data.Maybe"});
     const rel = try std.fmt.allocPrint(alloc, "base-0.1.0{c}Data{c}Maybe.rhi", .{ sep, sep });
     try writeFakeRhi(alloc, io, tmp.dir, rel, "Data.Maybe", 444, "pkg-bc");
 
@@ -2586,7 +3093,7 @@ test "tryLoadFromPackageDbs: package layout ignores stale root-level flat files"
     const io = testing.io;
     const sep = std.fs.path.sep;
 
-    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0", &.{"BaseLib"});
     const pkg_rel = try std.fmt.allocPrint(alloc, "base-0.1.0{c}BaseLib.rhi", .{sep});
     try writeFakeRhi(alloc, io, tmp.dir, pkg_rel, "BaseLib", 222, "pkg-bc");
     try writeFakeRhi(alloc, io, tmp.dir, "BaseLib.rhi", "BaseLib", 111, "stale-bc");
@@ -2620,7 +3127,7 @@ test "preloadPackageDb: package layout keys interfaces by iface.module_name" {
     const io = testing.io;
     const sep = std.fs.path.sep;
 
-    try writePackageDescriptor(alloc, io, tmp.dir, "rhc-prim-0.1.0", "rhc-prim", "0.1.0");
+    try writePackageDescriptor(alloc, io, tmp.dir, "rhc-prim-0.1.0", "rhc-prim", "0.1.0", &.{"RHC.Prim"});
     const rel = try std.fmt.allocPrint(alloc, "rhc-prim-0.1.0{c}RHC{c}Prim.rhi", .{ sep, sep });
     try writeFakeRhi(alloc, io, tmp.dir, rel, "RHC.Prim", 1234, "prim-bc");
 
@@ -2663,7 +3170,7 @@ test "compileProgram: implicit Prelude detected in package-layout db" {
         break :blk r.env.ifaces.get("Prelude").?;
     };
 
-    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0");
+    try writePackageDescriptor(alloc, io, tmp.dir, "base-0.1.0", "base", "0.1.0", &.{"Prelude"});
     try tmp.dir.createDirPath(io, "base-0.1.0");
     const tmp_root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
     const rhi_path = try std.fs.path.join(alloc, &.{ tmp_root, "base-0.1.0", "Prelude.rhi" });
@@ -4012,4 +4519,479 @@ test "compileProgram: #823 operator-free do-block error points at Main" {
         try testing.expect(d.span.start.line > 0);
     }
     try testing.expect(saw_error);
+}
+
+test "compile_env: compileProgramWithOptions forwards selection and package_name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\x :: Char
+        \\x = 'x'
+        \\
+    ;
+
+    var r = try compileProgramWithOptions(alloc, io, &.{.{
+        .module_name = "Main",
+        .source = main_src,
+        .file_id = 1,
+        .package_name = "base",
+    }}, &.{}, .{
+        .package_selection = .{
+            .hide_all_packages = true,
+            .packages = &.{"base"},
+            .package_ids = &.{"base-0.1.0"},
+            .this_unit_id = "main-1.0",
+            .no_user_package_db = true,
+        },
+    });
+    defer r.env.deinit();
+    try testing.expect(!r.result.had_errors);
+    try testing.expect(r.env.package_selection.hide_all_packages);
+    try testing.expectEqualStrings("base", r.env.package_selection.packages[0]);
+    try testing.expectEqualStrings("base-0.1.0", r.env.package_selection.package_ids[0]);
+    try testing.expectEqualStrings("main-1.0", r.env.package_selection.this_unit_id.?);
+    try testing.expect(r.env.package_selection.no_user_package_db);
+}
+
+test "compile_env: package selection errors emit E018/E020/E021 at invalid spans" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\x :: Char
+        \\x = 'x'
+        \\
+    ;
+    const Case = struct {
+        selection: package_db.Selection,
+        code: diag_mod.DiagnosticCode,
+        needles: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .selection = .{ .hide_all_packages = true, .packages = &.{"missing-pkg"} },
+            .code = .package_not_found,
+            .needles = &.{ "missing-pkg", "-package" },
+        },
+        .{
+            .selection = .{ .hide_all_packages = true, .package_ids = &.{"missing-1.0"} },
+            .code = .package_not_found,
+            .needles = &.{ "missing-1.0", "-package-id" },
+        },
+        .{
+            .selection = .{ .hide_all_packages = true, .this_unit_id = "bad id" },
+            .code = .invalid_unit_id,
+            .needles = &.{ "bad id", "-this-unit-id" },
+        },
+        .{
+            .selection = .{ .hide_all_packages = true, .this_unit_id = "base-0.1.0" },
+            .code = .unit_id_collision,
+            .needles = &.{ "base-0.1.0", "base" },
+        },
+    };
+
+    for (cases) |case| {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "Main",
+            .source = main_src,
+            .file_id = 1,
+        }}, &.{}, .{ .package_selection = case.selection });
+        defer r.env.deinit();
+
+        try testing.expect(r.result.had_errors);
+        try testing.expectEqual(@as(usize, 1), r.env.diags.errorCount());
+        const diag = r.env.diags.diagnostics.items[0];
+        try testing.expectEqual(case.code, diag.code);
+        try testing.expect(!diag.span.start.isValid());
+        try testing.expect(!diag.span.end.isValid());
+        for (case.needles) |needle| {
+            try testing.expect(std.mem.indexOf(u8, diag.message, needle) != null);
+        }
+    }
+}
+
+test "compile_env: hidden package import emits E019 at import span and blocks dependents" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const pkg_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Hidden.Pkg (val) where
+        \\val :: Char
+        \\val = 'x'
+        \\
+    ;
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import Hidden.Pkg
+        \\answer :: Char
+        \\answer = val
+        \\
+    ;
+
+    var r = try compileProgramWithOptions(alloc, io, &.{
+        .{
+            .module_name = "Hidden.Pkg",
+            .source = pkg_src,
+            .file_id = 1,
+            .package_name = "base",
+        },
+        .{
+            .module_name = "Main",
+            .source = main_src,
+            .file_id = 2,
+        },
+    }, &.{}, .{ .package_selection = .{ .hide_all_packages = true } });
+    defer r.env.deinit();
+
+    try testing.expect(r.result.had_errors);
+    var found_hidden = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable) {
+            return error.TestUnexpectedResult;
+        }
+        if (d.code == .package_hidden) {
+            found_hidden = true;
+            try testing.expect(d.span.start.isValid());
+            try testing.expectEqual(@as(u32, 2), d.span.start.file_id);
+            try testing.expectEqual(@as(u32, 3), d.span.start.line);
+            try testing.expect(std.mem.indexOf(u8, d.message, "Hidden.Pkg") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "base") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "-package base") != null);
+        }
+    }
+    try testing.expect(found_hidden);
+    try testing.expect(!r.env.ifaces.contains("Main"));
+}
+
+test "compile_env: hidden implicit Prelude points at module span and suggests -package base" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude (preludeAnswer) where
+        \\preludeAnswer :: Char
+        \\preludeAnswer = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\answer :: Char
+        \\answer = preludeAnswer
+        \\
+    ;
+
+    var r = try compileProgramWithOptions(alloc, io, &.{
+        .{
+            .module_name = "Prelude",
+            .source = prelude_src,
+            .file_id = 1,
+            .package_name = "base",
+        },
+        .{
+            .module_name = "Main",
+            .source = main_src,
+            .file_id = 2,
+        },
+    }, &.{}, .{ .package_selection = .{ .hide_all_packages = true } });
+    defer r.env.deinit();
+
+    try testing.expect(r.result.had_errors);
+    var found_hidden = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .package_hidden) {
+            found_hidden = true;
+            try testing.expect(d.span.start.isValid());
+            try testing.expectEqual(@as(u32, 2), d.span.start.file_id);
+            try testing.expect(std.mem.indexOf(u8, d.message, "Prelude") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "base") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "-package base") != null);
+        }
+    }
+    try testing.expect(found_hidden);
+    try testing.expect(!r.env.ifaces.contains("Main"));
+}
+
+test "compile_env: -hide-all-packages -package base builds while hidden dependency fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const prelude_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Prelude (preludeAnswer) where
+        \\preludeAnswer :: Char
+        \\preludeAnswer = 'x'
+        \\
+    ;
+    const main_src =
+        \\module Main where
+        \\answer :: Char
+        \\answer = preludeAnswer
+        \\
+    ;
+
+    var ok = try compileProgramWithOptions(alloc, io, &.{
+        .{
+            .module_name = "Prelude",
+            .source = prelude_src,
+            .file_id = 1,
+            .package_name = "base",
+        },
+        .{
+            .module_name = "Main",
+            .source = main_src,
+            .file_id = 2,
+        },
+    }, &.{}, .{ .package_selection = .{
+        .hide_all_packages = true,
+        .packages = &.{"base"},
+    } });
+    defer ok.env.deinit();
+    try testing.expect(!ok.result.had_errors);
+    try testing.expect(ok.env.ifaces.contains("Main"));
+    try testing.expect(ok.result.core.binds.len > 0);
+
+    const ghc_base_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module GHC.Base () where
+        \\baseDummy :: Char
+        \\baseDummy = 'y'
+        \\
+    ;
+    const bad_main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import GHC.Base
+        \\answer :: Char
+        \\answer = 'x'
+        \\
+    ;
+    var bad = try compileProgramWithOptions(alloc, io, &.{
+        .{
+            .module_name = "GHC.Base",
+            .source = ghc_base_src,
+            .file_id = 3,
+            .package_name = "rhc-internal",
+        },
+        .{
+            .module_name = "Main",
+            .source = bad_main_src,
+            .file_id = 4,
+        },
+    }, &.{}, .{ .package_selection = .{
+        .hide_all_packages = true,
+        .packages = &.{"base"},
+    } });
+    defer bad.env.deinit();
+
+    try testing.expect(bad.result.had_errors);
+    var found_hidden = false;
+    for (bad.env.diags.diagnostics.items) |d| {
+        if (d.code == .unbound_variable) return error.TestUnexpectedResult;
+        if (d.code == .package_hidden) {
+            found_hidden = true;
+            try testing.expectEqual(@as(u32, 4), d.span.start.file_id);
+            try testing.expectEqual(@as(u32, 3), d.span.start.line);
+            try testing.expect(std.mem.indexOf(u8, d.message, "GHC.Base") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "rhc-internal") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "-package rhc-internal") != null);
+        }
+    }
+    try testing.expect(found_hidden);
+    try testing.expect(!bad.env.ifaces.contains("Main"));
+}
+
+test "compile_env: descriptor exposes-modules distinguishes unexposed module" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    try writePackageDescriptor(alloc, io, tmp.dir, "mypkg-1.0", "mypkg", "1.0", &.{"My.Exposed"});
+    const rel = "mypkg-1.0/My/Hidden.rhi";
+    try writeFakeRhi(alloc, io, tmp.dir, rel, "My.Hidden", 777, null);
+    const tmp_z = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_z);
+    const tmp_root = tmp_z;
+
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import My.Hidden
+        \\answer :: Char
+        \\answer = 'x'
+        \\
+    ;
+    var r = try compileProgramWithOptions(alloc, io, &.{.{
+        .module_name = "Main",
+        .source = main_src,
+        .file_id = 1,
+    }}, &.{tmp_root}, .{});
+    defer r.env.deinit();
+
+    try testing.expect(r.result.had_errors);
+    var found_hidden = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .package_hidden) {
+            found_hidden = true;
+            try testing.expect(d.span.start.isValid());
+            try testing.expectEqual(@as(u32, 3), d.span.start.line);
+            try testing.expect(std.mem.indexOf(u8, d.message, "My.Hidden") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "mypkg") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "not exposed") != null);
+        }
+    }
+    try testing.expect(found_hidden);
+}
+
+test "compile_env: legacy flat package DB is hidden under -hide-all-packages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    try writeFakeRhi(alloc, io, tmp.dir, "FlatLib.rhi", "FlatLib", 555, null);
+    const tmp_z = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_z);
+    const tmp_root = tmp_z;
+
+    const main_src =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module Main where
+        \\import FlatLib
+        \\answer :: Char
+        \\answer = 'x'
+        \\
+    ;
+    var r = try compileProgramWithOptions(alloc, io, &.{.{
+        .module_name = "Main",
+        .source = main_src,
+        .file_id = 1,
+    }}, &.{tmp_root}, .{ .package_selection = .{ .hide_all_packages = true } });
+    defer r.env.deinit();
+
+    try testing.expect(r.result.had_errors);
+    var found_hidden = false;
+    for (r.env.diags.diagnostics.items) |d| {
+        if (d.code == .package_hidden) {
+            found_hidden = true;
+            try testing.expectEqual(@as(u32, 3), d.span.start.line);
+            try testing.expect(std.mem.indexOf(u8, d.message, "FlatLib") != null);
+            try testing.expect(std.mem.indexOf(u8, d.message, "-hide-all-packages") != null);
+        }
+    }
+    try testing.expect(found_hidden);
+}
+
+test "compile_env: this-unit-id salts home .rhi fingerprints only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+
+    const tmp_z = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(tmp_z);
+    const home_path = try std.fmt.allocPrint(alloc, "{s}/CacheUnit.hs", .{tmp_z});
+    const pkg_path = try std.fmt.allocPrint(alloc, "{s}/PkgCache.hs", .{tmp_z});
+    const source =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module CacheUnit where
+        \\x :: Char
+        \\x = 'x'
+        \\
+    ;
+
+    const fp1: u64 = blk: {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "CacheUnit",
+            .source = source,
+            .file_id = 1,
+            .source_path = home_path,
+        }}, &.{}, .{ .package_selection = .{ .this_unit_id = "main-1.0" } });
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("CacheUnit").?.fingerprint;
+    };
+    const fp2: u64 = blk: {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "CacheUnit",
+            .source = source,
+            .file_id = 2,
+            .source_path = home_path,
+        }}, &.{}, .{ .package_selection = .{ .this_unit_id = "main-2.0" } });
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("CacheUnit").?.fingerprint;
+    };
+    const fp0: u64 = blk: {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "CacheUnit",
+            .source = source,
+            .file_id = 3,
+            .source_path = home_path,
+        }}, &.{}, .{});
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("CacheUnit").?.fingerprint;
+    };
+
+    try testing.expect(fp1 != fp2);
+    try testing.expect(fp1 != fp0);
+    try testing.expect(fp2 != fp0);
+
+    const pkg_source =
+        \\{-# LANGUAGE NoImplicitPrelude #-}
+        \\module PkgCache where
+        \\y :: Char
+        \\y = 'y'
+        \\
+    ;
+    const pkg_fp1: u64 = blk: {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "PkgCache",
+            .source = pkg_source,
+            .file_id = 4,
+            .source_path = pkg_path,
+            .package_name = "base",
+        }}, &.{}, .{ .package_selection = .{ .this_unit_id = "main-1.0" } });
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("PkgCache").?.fingerprint;
+    };
+    const pkg_fp0: u64 = blk: {
+        var r = try compileProgramWithOptions(alloc, io, &.{.{
+            .module_name = "PkgCache",
+            .source = pkg_source,
+            .file_id = 5,
+            .source_path = pkg_path,
+            .package_name = "base",
+        }}, &.{}, .{});
+        defer r.env.deinit();
+        try testing.expect(!r.result.had_errors);
+        break :blk r.env.ifaces.get("PkgCache").?.fingerprint;
+    };
+    try testing.expectEqual(pkg_fp1, pkg_fp0);
 }
