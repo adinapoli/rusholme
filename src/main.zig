@@ -535,6 +535,7 @@ pub fn main(init: std.process.Init) !void {
                 build_res.args.repl != 0,
                 build_package_dbs.items,
                 .{},
+                std.EnumSet(rusholme.frontend.ast.LanguageExtension).initEmpty(),
                 opt_level,
                 rts_backend,
                 build_res.args.@"artifact-dir",
@@ -744,6 +745,7 @@ fn tryGhcCompat(
         false,
         package_db_paths,
         package_selection,
+        opts.language_extensions,
         opt_level,
         .arena,
         artifact_dir,
@@ -1184,6 +1186,7 @@ fn cmdBuild(
     is_repl: bool,
     package_dbs: []const []const u8,
     package_selection: rusholme.packages.package_db.Selection,
+    language_extensions: std.EnumSet(rusholme.frontend.ast.LanguageExtension),
     opt_level: rusholme.backend.llvm.OptLevel,
     rts_backend: rusholme.backend.grin_to_llvm.RtsBackend,
     artifact_dir: ?[]const u8,
@@ -1221,7 +1224,10 @@ fn cmdBuild(
         io,
         source_modules,
         package_dbs,
-        .{ .package_selection = package_selection },
+        .{
+            .package_selection = package_selection,
+            .language_extensions = language_extensions,
+        },
     );
     var session = &session_result.env;
     defer session.deinit();
