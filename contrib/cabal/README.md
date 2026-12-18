@@ -99,11 +99,69 @@ for both versions. The patched modules compile without warnings introduced by
 the patches (3.16: zero source warnings; 3.14: only pre-existing upstream
 `-Wderiving-typeable` warnings from compiling Cabal 3.14 under GHC 9.12).
 The patches were regenerated from pristine git trees and re-checked with
-`patch --dry-run -p1` and byte-for-byte `cmp` of the applied tree. Full-
-package-shell golden tests (slice B), rebuilding `cabal-install` and an
-end-to-end `cabal build` (slice C), residual GHC-version guards (slice D),
-and a path-filtered CI job / upstream Cabal test suite (slice E) remain
-follow-ups under #1039.
+`patch --dry-run -p1` and byte-for-byte `cmp` of the applied tree.
+
+### Golden driver (sub-step B of #1039)
+
+`contrib/cabal/golden/` contains the compiled `rhc-cabal-golden` package
+(`rhc-cabal-golden.cabal` + `Main.hs`) for patched Cabal/Cabal-syntax
+3.16.1.0 and the `rhc` CLI. `Main.hs` asserts:
+
+- `RHC` flavour parsing, pretty-printing and membership in
+  `knownCompilerFlavors`, plus the `compiler:` (`Flag CompilerFlavor`,
+  EOF-required) versus `CompilerId` (`rhc-0.1.0`) distinction;
+- the constant `rhcImplInfo` table and version-independent `getImplInfo`
+  (including for a modified RHC version);
+- pure `packageDbArgsDb` stacks and `renderGhcOptions`/`ghcInvocation` flags
+  (`--make`, `-O0`, `-fbuilding-cabal-package`, `-hide-all-packages`,
+  `-Wmissing-home-modules`, `-this-unit-id`, `-XHaskell2010`, `-outputdir`,
+  package-DB stack flags and the `-package-env=-` prefix);
+- `RHC.configure`, `Configure.configCompiler`/`configCompilerProgDb`,
+  `CompilerId RHC 0.1.0`, empty `compilerCompat`, the fixed
+  `Haskell2010` language entry, `compilerProperties`, `unitIdSupported`/
+  `backpackSupported` and both `OverloadedStrings` polarities;
+- `rhcProgram`/`rhcPkgProgram` registration (`rhc` / `rhc-pkg`), configured
+  paths/default args/versions, the configured `rhc` in the `ghcProgram` slot,
+  `HcPkg` dump/init/recache argv, monitor files (global/specific
+  `package.cache`, no user DB), `getInstalledPackages` parsing the boot `base`
+  package, the logging-wrapper invocation lines and `configureOptions --rhc`.
+
+The reproducible runner `contrib/cabal/validate-golden.sh` materialises
+pristine `Cabal-v3.16.1.0` (tag tarball or cached hypha sdists), applies
+`rhc-flavour-3.16.patch`, builds patched `Cabal-syntax` + `Cabal` and the
+golden package offline with cabal in a temporary workdir, then runs the
+golden binary under a logging `rhc` wrapper with `RHC_PACKAGE_PATH` and
+`GHC_PACKAGE_PATH` stripped from the environment. Usage:
+
+```bash
+# Prerequisite: zig build (or pass --rhc /path/to/rhc)
+contrib/cabal/validate-golden.sh 3.16 --no-network
+
+# Keep the patched tree, build/golden logs and wrapper invocation log
+contrib/cabal/validate-golden.sh 3.16 --no-network --keep-work
+
+# Explicit rhc binary
+contrib/cabal/validate-golden.sh --no-network --rhc ./zig-out/bin/rhc
+```
+
+`GHC`, `CABAL`, `RHC` (default `<repo>/zig-out/bin/rhc`), `JOBS` and
+`HYPHA_SOURCE_DIR` are resolved/read like `validate-patches.sh`; missing
+executables or an `rhc` whose `--print-global-package-db` boot store is absent
+exit 2 with `zig build` guidance. `--version` prints the script version;
+an optional positional `3.16` is accepted (3.14 is rejected because the golden
+driver targets 3.16.1.0 only). Failures print the relevant log tail, save the
+full build/golden/invocation logs to
+`$TMPDIR/cabal-rhc-validate-golden.log`, preserve the workdir only with
+`--keep-work`, and never print `PASSED`. Like `validate-patches.sh
+--no-network`, offline builds require the local cabal store to be populated
+(notably `alex`).
+
+Golden validation result (2026-12-18): `validate-golden.sh 3.16 --no-network`
+passes against GHC 9.12.2 / cabal-install 3.16.1.0 and `rhc 0.1.0`
+(`rhc-cabal-golden: PASS`; zero warnings in patched modules and the golden
+package). Rebuilding `cabal-install` and an end-to-end `cabal build`
+(slice C), residual GHC-version guards (slice D), and a path-filtered CI job /
+upstream Cabal test suite (slice E) remain follow-ups under #1039.
 
 ## Hunk map
 
@@ -133,14 +191,18 @@ the complementary polarity.
 
 ## Status
 
-- **Compile-validated (sub-step A of #1039).** Both patches apply cleanly to
-  pristine tag checkouts (`patch --dry-run -p1` plus applied-tree `cmp`) and
-  build patched `Cabal-syntax` + `Cabal` libraries under GHC 9.12.2 /
-  cabal-install 3.16.1.0 with the validator above. They have **not** been
-  exercised by upstream Cabal unit tests or a rebuilt `cabal-install`; the
-  golden driver (B), `cabal-install` rebuild + e2e (C), residual
-  GHC-version guards (D) and CI/full test suite (E) remain follow-ups under
-  #1039.
+- **Compile-validated (sub-step A of #1039) and golden-validated (sub-step B
+  of #1039).** Both patches apply cleanly to pristine tag checkouts
+  (`patch --dry-run -p1` plus applied-tree `cmp`) and build patched
+  `Cabal-syntax` + `Cabal` libraries under GHC 9.12.2 / cabal-install
+  3.16.1.0 with the validator above. Slice B's compiled `rhc-cabal-golden`
+  driver (`contrib/cabal/golden/`, run by `validate-golden.sh`) also passes
+  against patched 3.16.1.0 and `rhc 0.1.0`, covering flavour/impl-info/
+  rendering, configure/probe results, package-DB readback/monitor files,
+  `rhc pkg` argv and `configureOptions --rhc`. They have **not** been
+  exercised by upstream Cabal unit tests or a rebuilt `cabal-install`;
+  `cabal-install` rebuild + e2e (C), residual GHC-version guards (D) and
+  CI/full test suite (E) remain follow-ups under #1039.
 - Other Cabal modules with exhaustive `CompilerFlavor` cases (e.g.
   `Register.hs`, `Install.hs`, `Haddock.hs`, `PreProcess.hs`) either have
   wildcard fallbacks or belong to the deferred library/registration/repl paths;
@@ -198,11 +260,12 @@ end-to-end `cabal build` works yet.
   probe smoke passes `-package base` under `-hide-all-packages`. Duplicate
   version/flat-DB policy remains first-match (#1045), and unit-qualified
   interface identity/registration remains #1041.
-- **cabal-install and end-to-end validation (#1039)**: only Cabal-the-library
-  is patched and compile-validated here. Rebuilding `cabal-install` with
-  `compiler: rhc` (compiler selection/driver wiring), the golden Cabal driver
-  (slice B), end-to-end `cabal build` coverage (slice C), residual guards
-  (slice D) and CI/full Cabal tests (slice E) are follow-ups.
+- **cabal-install and end-to-end validation (#1039)**: Cabal-the-library is
+  patched, compile-validated (slice A) and golden-validated (slice B) here,
+  but `cabal-install` is not rebuilt. Rebuilding `cabal-install` with
+  `compiler: rhc` (compiler selection/driver wiring) and end-to-end
+  `cabal build` coverage (slice C), residual guards (slice D) and CI/full
+  Cabal tests (slice E) are follow-ups.
 - **ROADMAP**: rows for follow-ups #1032 and #1038–#1041 still need to be
   added under Phase 4 (#658); that bookkeeping sync is a separate
   project-planning change.

@@ -290,9 +290,13 @@ The companion patch artifact targets Cabal tags `Cabal-v3.14.1.0` and
 tree and validated with `patch --dry-run -p1` plus an applied-tree `cmp` check.
 Both patches are compile-validated (sub-step A of #1039) against pristine
 `Cabal-syntax` + `Cabal` libraries with GHC 9.12.2 / cabal-install 3.16.1.0
-via `contrib/cabal/validate-patches.sh`; see `contrib/cabal/README.md`
+via `contrib/cabal/validate-patches.sh`. Sub-step B adds the compiled
+`rhc-cabal-golden` driver (`contrib/cabal/golden/`) and
+`contrib/cabal/validate-golden.sh`; it validates the patched 3.16.1.0
+flavour, probe/configure, option rendering, monitor files and package-tool
+argv against `rhc` (passing 2026-12-18). See `contrib/cabal/README.md`
 (companion artifact) for base tags, apply instructions, hunk map, validation
-commands/status and remaining sub-steps B–E (#1039).
+commands/status and remaining sub-steps C–E (#1039).
 
 ---
 
@@ -600,8 +604,9 @@ all required `--info` keys (including `Project Unit Id`, the toolchain keys,
 once that #1029 contract lands: the query sequence and the `--make` smoke run
 automatically against the installed `zig-out/bin/rhc`. The suite depends on
 `b.getInstallStep()` and is marked `has_side_effects = true` because the
-installed binary is external to the run step's cache key. #1039 slice B
-can add Cabal-side golden tests against the patched Cabal library; the probe
+installed binary is external to the run step's cache key. #1039 slice B adds
+Cabal-side golden tests against the patched Cabal library in
+`contrib/cabal/golden/` (run by `contrib/cabal/validate-golden.sh`); the probe
 harness stays the fast CI gate for the CLI contract.
 
 ---
@@ -648,19 +653,22 @@ Known limitations of this design slice, each tracked by a GitHub issue:
    `rhc pkg dump`/`init`/`update`/`register` with `--package-db`/`--global`/
    `--no-user-*` flags and `InstalledPackageInfo`-compatible output (the
    existing store is JSON/human-readable; #650/#651 design).
-2. **Cabal upstream patch, compilation/validation and `cabal-install` wiring
-   (#1039)**: sub-step A compile-validates both companion patches against
-   pristine `Cabal-syntax` + `Cabal` library builds with
-   `contrib/cabal/validate-patches.sh` (GHC 9.12.2 / cabal-install 3.16.1.0).
-   Remaining slices: **B** targeted Cabal golden driver
-   (`classifyCompilerFlavor`, `getImplInfo`, renderer and configure/package-tool
-   argv); **C** rebuild `cabal-install` against the local patched libraries and
-   run an end-to-end simple-executable `cabal build` using `compiler: rhc` /
-   `with-compiler: <path>` (depends on #1038/#1040); **D** address the residual
-   GHC-version branches documented under
-   [Residual GHC-version branches](#residual-ghc-version-branches); **E** add a
-   path-filtered CI job and upstream/full Cabal tests. Also revisit whether a
-   `rhc-pkg` alias is needed.
+2. **Cabal upstream patch and `cabal-install` wiring (#1039)**: sub-step A
+   compile-validates both companion patches against pristine `Cabal-syntax` +
+   `Cabal` library builds with `contrib/cabal/validate-patches.sh` (GHC
+   9.12.2 / cabal-install 3.16.1.0). Sub-step B adds the targeted Cabal
+   golden driver (`contrib/cabal/golden/`) and reproducible runner
+   (`contrib/cabal/validate-golden.sh`) covering `classifyCompilerFlavor`,
+   `getImplInfo`, renderer, configure/probe, monitor files, package-DB
+   readback and package-tool argv; `validate-golden.sh 3.16 --no-network`
+   passes (2026-12-18). Remaining slices: **C** rebuild `cabal-install`
+   against the local patched libraries and run an end-to-end
+   simple-executable `cabal build` using `compiler: rhc` /
+   `with-compiler: <path>` (depends on #1038/#1040); **D** address the
+   residual GHC-version branches documented under
+   [Residual GHC-version branches](#residual-ghc-version-branches); **E** add
+   a path-filtered CI job and upstream/full Cabal tests. Also revisit whether
+   a `rhc-pkg` alias is needed.
 3. **Explicit `-package-db` path diagnostics (follow-up from #1040/#1050)**:
    Environment-derived package-database paths (`RHC_PACKAGE_PATH`/
    `GHC_PACKAGE_PATH`) are validated eagerly, while explicit `-package-db`
@@ -680,10 +688,23 @@ Known limitations of this design slice, each tracked by a GitHub issue:
 6. **ROADMAP sync**: add rows for follow-ups #1032 and #1038–#1041 under Phase
    4 (#658) via the project-planning workflow (this change intentionally does
    not edit `ROADMAP.md`/`DESIGN.md`).
-7. **Cabal-side golden tests (#1039 slice B)**: now that the patches compile
-   against a real Cabal build, add tests proving `configCompilerEx`, `getGhcInfo`,
+7. **Cabal-side golden tests (#1039 slice B)**: implemented in
+   `contrib/cabal/golden/` (`rhc-cabal-golden.cabal` + `Main.hs`) and run by
+   `contrib/cabal/validate-golden.sh` against patched Cabal/Cabal-syntax
+   3.16.1.0 plus a logging `rhc` wrapper. The driver proves `configCompilerEx`/
+   `RHC.configure`, `configCompiler`/`configCompilerProgDb`, `getGhcInfo`,
    `getExtensions` and the fixed RHC language list accept the patched flavour
-   and probe responses.
+   and probe responses; it also covers flavour parsing/pretty, `rhcImplInfo`/
+   `getImplInfo`, renderer/package-DB args, program-DB attributes,
+   `ghcInvocation`, `HcPkg` dump/init/recache argv, monitor files,
+   `getInstalledPackages` boot `base` readback, wrapper invocation log
+   assertions and `configureOptions --rhc`. Validation on 2026-12-18 passes
+   with GHC 9.12.2 / cabal-install 3.16.1.0 (`rhc-cabal-golden: PASS`, zero
+   warnings in patched modules and golden package). It is deliberately not
+   wired into `zig build test`; slices C (rebuild `cabal-install` + end-to-end
+   `cabal build`), D (residual GHC-version guards) and E (path-filtered CI
+   job / upstream Cabal tests) remain follow-ups under #1039. Re-run
+   `validate-golden.sh 3.16 --no-network` after #1033/#1050 or patch changes.
 
 ---
 
