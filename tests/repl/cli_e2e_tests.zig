@@ -1824,6 +1824,60 @@ test "cli e2e: ghc compat -c emits artifacts without linking" {
     try expectContains(c_result.stderr, "probe.c");
 }
 
+test "cli e2e: ghc compat rejects LANGUAGE CPP pragma (#1036)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "{-# LANGUAGE CPP #-}\nmodule Main where\n\nmain :: IO ()\nmain = putStrLn \"cpp-not-supported\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out = try std.fs.path.join(allocator, &.{ dir, "cpp-exe" });
+    defer allocator.free(out);
+
+    const result = try runRhc(allocator, &.{ "--make", "-package-env=-", main_path, "-o", out });
+    defer result.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 1 }, result.term);
+    try expectContains(result.stderr, "Main.hs:1:14-17");
+    try expectContains(result.stderr, "CPP preprocessing is not supported: rhc does not run a C preprocessor");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "cpp-exe", .{}));
+}
+
+test "cli e2e: ghc compat still builds with NoCPP pragma (#1036)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Main.hs",
+        .data = "{-# LANGUAGE NoCPP #-}\nmodule Main where\n\nmain :: IO ()\nmain = putStrLn \"no-cpp-ok\"\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "Main.hs" });
+    defer allocator.free(main_path);
+    const out = try std.fs.path.join(allocator, &.{ dir, "nocpp-exe" });
+    defer allocator.free(out);
+
+    const result = try runRhc(allocator, &.{ "--make", "-package-env=-", main_path, "-o", out });
+    defer result.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, result.term);
+
+    const run = try runProgram(allocator, out);
+    defer run.deinit(allocator);
+    try testing.expectEqual(process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("no-cpp-ok\n", run.stdout);
+}
+
 test "cli e2e: ghc compat rejects unsupported codegen flags" {
     const allocator = testing.allocator;
     const io = testing.io;
